@@ -1237,6 +1237,24 @@ private fun DualRoleModelPicker(isExecutor: Boolean, current: String, onPick: (S
             .onFailure { error = it.message }
     }
 
+    // T-ML76: bila model saat ini (default/persenjataan) bukan gratis yang
+    // diketahui hidup, pilih otomatis model gratis pertama yang tersedia
+    // dari katalog gateway supaya putaran pertama tidak langsung batal
+    // karena model berbayar / mati. User tetap bisa mengganti via picker.
+    var autoPicked by remember { mutableStateOf(false) }
+    LaunchedEffect(models, current, autoPicked) {
+        if (autoPicked || models == null || models.isEmpty()) return@LaunchedEffect
+        val curOkFree = current.isNotBlank() &&
+            ModelStatus.isFree(provider, current) &&
+            ModelStatus.stateOf(provider.id, current) == ModelStatus.State.OK
+        if (!curOkFree) {
+            ModelStatus.pickFreeAvailable(provider, models)?.let { picked ->
+                autoPicked = true
+                onPick(picked)
+            }
+        }
+    }
+
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(

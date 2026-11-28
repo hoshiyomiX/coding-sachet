@@ -328,6 +328,47 @@ class CodingSachetUnitTest {
         assertTrue(ModelStatus.passesFreeFilter(Providers.APINEX, "free/glm-5.3-flashx"))
         ModelStatus.apply("apinex", "free/claude-opus-4.6", ModelStatus.State.OK, false, ModelStatus.Tier.SUBSCRIPTION, now = 1)
         assertFalse("APInex tier langganan = disembunyikan", ModelStatus.passesFreeFilter(Providers.APINEX, "free/claude-opus-4.6"))
+
+        // T-ML76: free/ + tier top-up (bayar per token) juga BUKAN gratis —
+        // sweep verdict meng-override prefiks, bukan hanya SUBSCRIPTION.
+        ModelStatus.apply("apinex", "free/topup-flash", ModelStatus.State.OK, false, ModelStatus.Tier.TOPUP, now = 1)
+        assertFalse("free/ + tier topup = bukan free", ModelStatus.isFree(Providers.APINEX, "free/topup-flash"))
+        assertFalse("free/ + tier topup = disembunyikan dari filter gratis", ModelStatus.passesFreeFilter(Providers.APINEX, "free/topup-flash"))
+    }
+
+    @Test
+    fun modelStatusPickFreeAvailable() {
+        ModelStatus.reset()
+        val models = listOf(
+            "ngodeai/glm-5.3-flash",   // free + OK   <- dipilih
+            "ngodeai/minimax-m3.1-flash", // free + OK
+            "ngodeai/claude-haiku-5.5",   // topup + OK (lewati)
+            "ngodeai/glm-5.3",            // topup + OK (lewati)
+            "ngodeai/baru-belum-tahu",    // free? + UNKNOWN (lewati, belum dikenal)
+            "ngodeai/mati-model",         // free + DEAD (lewati)
+        )
+        ModelStatus.apply("ngodeai", "ngodeai/glm-5.3-flash", ModelStatus.State.OK, true, ModelStatus.Tier.FREE, now = 1)
+        ModelStatus.apply("ngodeai", "ngodeai/minimax-m3.1-flash", ModelStatus.State.OK, true, ModelStatus.Tier.FREE, now = 1)
+        ModelStatus.apply("ngodeai", "ngodeai/claude-haiku-5.5", ModelStatus.State.OK, false, ModelStatus.Tier.TOPUP, now = 1)
+        ModelStatus.apply("ngodeai", "ngodeai/glm-5.3", ModelStatus.State.OK, false, ModelStatus.Tier.TOPUP, now = 1)
+        ModelStatus.apply("ngodeai", "ngodeai/baru-belum-tahu", ModelStatus.State.UNKNOWN, null, null, now = 1)
+        ModelStatus.apply("ngodeai", "ngodeai/mati-model", ModelStatus.State.DEAD, true, ModelStatus.Tier.FREE, now = 1)
+
+        val picked = ModelStatus.pickFreeAvailable(Providers.NGODEAI, models)
+        assertEquals("ngodeai/glm-5.3-flash", picked) // pertama yang free & OK
+
+        // Semua topup / tidak dikenal / mati -> null.
+        ModelStatus.reset()
+        val paidOnly = listOf("ngodeai/claude-haiku-5.5", "ngodeai/glm-5.3")
+        ModelStatus.apply("ngodeai", "ngodeai/claude-haiku-5.5", ModelStatus.State.OK, false, ModelStatus.Tier.TOPUP, now = 1)
+        ModelStatus.apply("ngodeai", "ngodeai/glm-5.3", ModelStatus.State.OK, false, ModelStatus.Tier.TOPUP, now = 1)
+        assertNull(ModelStatus.pickFreeAvailable(Providers.NGODEAI, paidOnly))
+
+        // Model yang free tapi DEAD jangan dipilih.
+        ModelStatus.reset()
+        val deadFree = listOf("ngodeai/mati-model")
+        ModelStatus.apply("ngodeai", "ngodeai/mati-model", ModelStatus.State.DEAD, true, ModelStatus.Tier.FREE, now = 1)
+        assertNull(ModelStatus.pickFreeAvailable(Providers.NGODEAI, deadFree))
     }
 
     @Test

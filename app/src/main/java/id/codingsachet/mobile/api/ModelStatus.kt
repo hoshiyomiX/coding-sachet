@@ -100,17 +100,32 @@ object ModelStatus {
      *
      * T-ML49 (probe langsung 2026-11-20): prefix free/ TIDAK lagi menjamin
      * gratis — 8 model free/ kini allowFree:false dan menolak key
-     * free-plan dengan 402 "subscription". Entri sweep tier=SUBSCRIPTION
-     * meng-OVERRIDE prefix: model itu keluar dari filter "gratis saja"
-     * dan badge-nya jadi "langganan". Enri tanpa tier (belum di-sweep /
-     * probe fallback) tetap pakai prefix — perilaku lama.
+     * free-plan dengan 402 "subscription". Sweep tier=SUBSCRIPTION dan
+     * tier=TOPUP keduanya OVERRIDE prefix: model itu keluar dari filter
+     * "gratis saja" dan badge-nya jadi berbayar. Entri tanpa tier (belum
+     * di-sweep / probe fallback) tetap pakai prefix — perilaku lama.
      */
     fun isFree(provider: Provider, model: String): Boolean {
         if (provider.isFreeByPrefix(model)) {
-            return entry(provider.id, model)?.tier != Tier.SUBSCRIPTION
+            val e = entry(provider.id, model)
+            return when (e?.tier) {
+                Tier.FREE -> true        // sweep konfirmasi: tier gratis
+                Tier.SUBSCRIPTION -> false  // sweep konfirmasi: langganan (bayar)
+                Tier.TOPUP -> false      // sweep konfirmasi: top-up (bayar per token)
+                null -> true             // belum di-sweep: prefix free/ tetap gaps sebagai gratis
+            }
         }
         return provider.freeModelPrefix == null && entry(provider.id, model)?.free == true
     }
+
+    /**
+     * Pilih model gratis yang known hidup (state OK) dari [models] untuk
+     * fallback otomatis saat model default/persenjataan bukan gratis atau
+     * sudah mati. Kembalikan null bila tidak ada yang diketahui gratis &
+     * hidup — biarkan user yang pilih, jangan sembarang.
+     */
+    fun pickFreeAvailable(provider: Provider, models: List<String>): String? =
+        models.firstOrNull { m -> isFree(provider, m) && stateOf(provider.id, m) == State.OK }
 
     /**
      * Does this model belong in the "free only" (gratis saja) list?
