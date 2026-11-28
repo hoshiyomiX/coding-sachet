@@ -386,7 +386,7 @@ private fun SectionTitle(t: String) {
 
 /**
  * Konfigurasi JSON: OpenAI-compatible request-body options merged into
- * every gateway chat call (apinex.bond/developers/models/chat). Structured
+ * every gateway chat call (docs.ngodeai.net). Structured
  * fields + a free-form "JSON tambahan" object; the agent server strips
  * agent-owned keys (model, messages, stream, tools, …) either way.
  */

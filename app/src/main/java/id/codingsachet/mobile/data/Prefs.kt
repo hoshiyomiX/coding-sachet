@@ -9,7 +9,7 @@ import id.codingsachet.mobile.api.Providers
 class Prefs(ctx: Context) {
     private val sp: SharedPreferences = ctx.getSharedPreferences("sachet", Context.MODE_PRIVATE)
 
-    /** The active provider: "apinex" (default), "nvidia", "seek" or "ngodeai". */
+    /** The active provider: "ngodeai" (default), "apinex", "nvidia" or "seek". */
     var provider: String
         get() = sp.getString("provider", DEFAULT_PROVIDER) ?: DEFAULT_PROVIDER
         set(v) = sp.edit().putString("provider", v).apply()
@@ -180,6 +180,6 @@ class Prefs(ctx: Context) {
 
     companion object {
         const val DEFAULT_PORT = 8765
-        const val DEFAULT_PROVIDER = "apinex"
+        const val DEFAULT_PROVIDER = "ngodeai"
     }
 }

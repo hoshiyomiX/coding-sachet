@@ -630,49 +630,49 @@ class CodingSachetUnitTest {
 
     @Test
     fun ocOptionsBuildsSectionForMatchingProvider() {
-        val o = OcOptions.build("apinex", "apinex", "free/glm-5.3-flash", "free/minimax-m3.1-flash")!!
+        val o = OcOptions.build("ngodeai", "ngodeai", "ngodeai/glm-5.3-flash", "ngodeai/minimax-m3.1-flash")!!
         val oc = o["oc"] as JsonObject
-        assertEquals("free/glm-5.3-flash", (oc["orchestrator"] as kotlinx.serialization.json.JsonPrimitive).content)
-        assertEquals("free/minimax-m3.1-flash", (oc["executor"] as kotlinx.serialization.json.JsonPrimitive).content)
+        assertEquals("ngodeai/glm-5.3-flash", (oc["orchestrator"] as kotlinx.serialization.json.JsonPrimitive).content)
+        assertEquals("ngodeai/minimax-m3.1-flash", (oc["executor"] as kotlinx.serialization.json.JsonPrimitive).content)
     }
 
     @Test
     fun ocOptionsNullWhenProviderMismatched() {
         // Batas v1: satu provider per run — pilihan milik provider lain
         // tidak pernah dikirim (server tidak mendapat kunci oc palsu).
-        assertNull(OcOptions.build("ngodeai", "apinex", "free/glm-5.3-flash", "free/minimax-m3.1-flash"))
-        assertNull(OcOptions.build("apinex", "", "free/glm-5.3-flash", "free/minimax-m3.1-flash"))
+        assertNull(OcOptions.build("ngodeai", "apinex", "ngodeai/glm-5.3-flash", "ngodeai/minimax-m3.1-flash"))
+        assertNull(OcOptions.build("ngodeai", "", "ngodeai/glm-5.3-flash", "ngodeai/minimax-m3.1-flash"))
     }
 
     @Test
     fun ocOptionsNullWhenBothBlankOrIdentical() {
-        assertNull(OcOptions.build("apinex", "apinex", "", ""))
-        assertNull(OcOptions.build("apinex", "apinex", "  ", " "))
-        assertNull(OcOptions.build("apinex", "apinex", "m", "m"))
-        assertNull(OcOptions.build("apinex", "apinex", "m", " m ")) // trim sebelum banding
+        assertNull(OcOptions.build("ngodeai", "ngodeai", "", ""))
+        assertNull(OcOptions.build("ngodeai", "ngodeai", "  ", " "))
+        assertNull(OcOptions.build("ngodeai", "ngodeai", "m", "m"))
+        assertNull(OcOptions.build("ngodeai", "ngodeai", "m", " m ")) // trim sebelum banding
     }
 
     @Test
     fun ocOptionsPartialRolesAreLegal() {
         // Executor saja: model chat aktif yang menjadi orchestrator.
-        val execOnly = OcOptions.build("apinex", "apinex", "", "free/minimax-m3.1-flash")!!
+        val execOnly = OcOptions.build("ngodeai", "ngodeai", "", "ngodeai/minimax-m3.1-flash")!!
         val oc = execOnly["oc"] as JsonObject
         assertNull(oc["orchestrator"])
-        assertEquals("free/minimax-m3.1-flash", (oc["executor"] as kotlinx.serialization.json.JsonPrimitive).content)
+        assertEquals("ngodeai/minimax-m3.1-flash", (oc["executor"] as kotlinx.serialization.json.JsonPrimitive).content)
         // Orchestrator saja: run tetap single-model di model itu (executor kosong).
-        val orchOnly = OcOptions.build("apinex", "apinex", "free/glm-5.3-flash", "")!!
+        val orchOnly = OcOptions.build("ngodeai", "ngodeai", "ngodeai/glm-5.3-flash", "")!!
         val oc2 = orchOnly["oc"] as JsonObject
-        assertEquals("free/glm-5.3-flash", (oc2["orchestrator"] as kotlinx.serialization.json.JsonPrimitive).content)
+        assertEquals("ngodeai/glm-5.3-flash", (oc2["orchestrator"] as kotlinx.serialization.json.JsonPrimitive).content)
         assertNull(oc2["executor"])
     }
 
     @Test
     fun ocOptionsDefaultsPinApinexDualModel() {
         // Owner order (engine oc utama): default aktif = free/glm-5.3-flash
-        // keduanya provider apinex (satu provider, syarat v1).
-        assertEquals("free/glm-5.3-flash", OcOptions.DEFAULT_ORCHESTRATOR)
-        assertEquals("free/minimax-m3.1-flash", OcOptions.DEFAULT_EXECUTOR)
-        assertEquals("apinex", OcOptions.DEFAULT_PROVIDER)
+        // keduanya provider ngodeai (satu provider, syarat v1).
+        assertEquals("ngodeai/glm-5.3-flash", OcOptions.DEFAULT_ORCHESTRATOR)
+        assertEquals("ngodeai/minimax-m3.1-flash", OcOptions.DEFAULT_EXECUTOR)
+        assertEquals("ngodeai", OcOptions.DEFAULT_PROVIDER)
         assertNotNull(OcOptions.build(OcOptions.DEFAULT_PROVIDER, OcOptions.DEFAULT_PROVIDER, OcOptions.DEFAULT_ORCHESTRATOR, OcOptions.DEFAULT_EXECUTOR))
     }
 

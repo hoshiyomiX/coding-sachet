@@ -25,9 +25,9 @@ import kotlinx.serialization.json.put
  *  - string dipangkas; kosong setelah trim diabaikan.
  */
 object OcOptions {
-    const val DEFAULT_ORCHESTRATOR = "free/glm-5.3-flash"
-    const val DEFAULT_EXECUTOR = "free/minimax-m3.1-flash"
-    const val DEFAULT_PROVIDER = "apinex"
+    const val DEFAULT_ORCHESTRATOR = "ngodeai/glm-5.3-flash"
+    const val DEFAULT_EXECUTOR = "ngodeai/minimax-m3.1-flash"
+    const val DEFAULT_PROVIDER = "ngodeai"
 
     /** Objek `{ "oc": { orchestrator?, executor? } }`, atau null bila
      *  konfigurasi dual tidak berlaku untuk provider aktif. */
