@@ -47,8 +47,7 @@ import id.codingsachet.mobile.ui.sachetSuccess
  * row to expand args/output (kept from T-ML58).
  */
 
-/** Monogram letter + theme color identifying a tool (T-ML58 #2 lineage —
- *  engine Pi emits its native tool names too, not just legacy ones). */
+/** Monogram letter + theme color identifying a tool. */
 @Composable
 internal fun toolGlyph(name: String): Pair<String, Color> {
     val c = MaterialTheme.colorScheme

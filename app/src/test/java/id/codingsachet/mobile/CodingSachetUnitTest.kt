@@ -872,7 +872,7 @@ class CodingSachetUnitTest {
         // (read_lines was never mentioned before — AUDIT-TOKEN §6.2#2,
         // 40/40 field reads used bash cat/sed), the syntax-gate contract,
         // and the definition-of-done answer format. The server side
-        // (agent.js todo-nudge + tools.js syntaxGate) enforces what this
+        // (server-side todo-nudge + syntax gate) enforces what this
         // text promises.
         // T-ML40 (owner order sesi 28 — analisa log 149.739 tok): the
         // roster grew to 6 (todo = the sanctioned RENCANA.md editor), the

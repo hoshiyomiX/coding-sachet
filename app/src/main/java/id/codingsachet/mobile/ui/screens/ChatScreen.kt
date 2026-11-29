@@ -907,7 +907,7 @@ private fun MessageBubble(
                 m.toolCalls?.let { calls ->
                     if (calls.size >= 3) {
                         // T-ML58 #2: satu putaran dengan banyak panggilan →
-                        // satu grup (mis. batch eksplorasi engine legacy).
+                        // satu grup (mis. batch eksplorasi satu balasan).
                         ToolCardGroup(
                             calls.map { call -> cardFor(call, toolResults, activeCallIds) },
                             String.format(s.toolGroupFmt, calls.size),

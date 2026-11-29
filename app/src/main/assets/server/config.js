@@ -156,9 +156,8 @@ const config = {
   defaultProvider: 'apinex',
 
   // Engine SATU-SATUNYA /api/chat: "oc" (oc-bridge.js — OpenCode
-  // `opencode serve` sebagai child process). Engine Pi & legacy DIHAPUS
-  // (owner order 2026-11-27). Env SACHET_ENGINE tidak berpengaruh lagi;
-  // rute lain (models/quota/verify/fs) tetap gateway-direct.
+  // `opencode serve` sebagai child process). Env SACHET_ENGINE tidak
+  // berpengaruh lagi; rute lain (models/quota/verify/fs) tetap gateway-direct.
   engine: 'oc',
 
   port: Number(process.env.SACHET_PORT || 8765),

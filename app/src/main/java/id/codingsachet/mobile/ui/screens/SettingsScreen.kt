@@ -226,9 +226,8 @@ fun SettingsScreen(onBack: () -> Unit, onLangChange: (String) -> Unit) {
                     Graph.prefs.noSeccomp = it
                 },
             )
-            // T-ML45: pilihan engine agent. Urutan prioritas: oc → pi →
-            // legacy. Nilai dibaca server saat BOOT lewat env
-            // SACHET_ENGINE — restart server setelah ganti.
+            // T-ML45: engine agent tunggal — OpenCode (oc). Env
+            // SACHET_ENGINE konstan "oc"; tidak ada pemilihan engine.
             Text(s.engineOc, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
             Text(s.engineOcHint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             // Only offered when a su binary is present — toggling it on a

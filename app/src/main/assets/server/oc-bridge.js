@@ -5,8 +5,7 @@
 // Menjalankan `opencode serve` sebagai CHILD PROCESS di dalam guest proot,
 // dikendalikan lewat HTTP (Basic auth, base path /api), lalu menerjemahkan
 // event SSE OpenCode menjadi event SSE yang SUDAH dipakai aplikasi —
-// ChatScreen/ChatEngine TIDAK berubah sama sekali (kontrak sama dengan
-// pi-bridge.js / agent.js).
+// ChatScreen/ChatEngine TIDAK berubah sama sekali (kontrak SSE tetap sama).
 //
 // Kontrak API v2.2.0 (DIVERIFIKASI LIVE di guest proot, lihat AUDIT-OPENCODE.md):
 //   auth      : HTTP Basic base64("opencode:" + OPENCODE_SERVER_PASSWORD)
@@ -43,7 +42,7 @@
 // memakai tool (indikasi tugas eksekusi), bridge POST /model → executor lalu
 // re-prompt. Tanpa tool = tanpa handoff → model murah tidak dipanggil untuk
 // tanya-jawab murni (hemat). Batas v1: executor satu provider dengan
-// orchestrator (satu API key per run) — sama seperti Pi.
+// orchestrator (satu API key per run).
 
 const { spawn } = require('child_process');
 const http = require('http');
@@ -72,7 +71,7 @@ const SILENCE_MS = envInt('SACHET_OC_SILENCE_MS', 60000);
 // T-ML71: saat tool masih dieksekusi (bash/apt panjang), OpenCode TIDAK
 // mengirim event apa pun — diam 60s generation TIDAK boleh membunuh run di
 // tengah tool. Anggaran diam terpisah untuk fase tool sebelum menyatakan
-// macet; harus > bash timeout terpanjang yang wajar di proot (legacy 120s).
+// macet; harus > bash timeout terpanjang yang wajar di proot.
 const TOOL_SILENCE_MS = envInt('SACHET_OC_TOOL_SILENCE_MS', 480000);
 // Bukti lapangan 2026-11-28 (engine v2.4.2, logcat-125957/-141913): sesi
 // raksasa (2000+ pesan) memicu auto-compaction OpenCode; setelah
@@ -94,7 +93,7 @@ function silenceBudget(firstEvent, openTools, postCompaction) {
   return SILENCE_MS;
 }
 
-// Prompt sistem hemat-token yang sama dengan Pi (T-ML58 #1) — OpenCode
+// Prompt sistem hemat-token (T-ML58 #1) — OpenCode
 // memakai prompt bawaannya; kita hanya menambah aturan bahasa + disiplin.
 const APPEND_SYSTEM =
   'Always answer in the same language as the user message. ' +
@@ -178,10 +177,10 @@ const OC_ORCH_ROLE =
  *  lebih stabil dengan instruksi Inggris), inti protokol coding saja.
  *  PENTING (audit #1, 2026-11-27): daftar tool HARUS nama tool OpenCode
  *  yang sebenarnya (bash/read/write/edit/glob/grep/list/webfetch/todo) —
- *  prompt lama menyebut read_file/read_lines/write_file/list_dir (nama tool
- *  engine legacy) dan model menurutinya → "No tool named … is currently
- *  available" (bukti event live oc-audit-dir, 2/2 run mock memanggil tool
- *  yang tidak ada). */
+ *  prompt lama menyebut read_file/read_lines/write_file/list_dir (tool yang
+ *  tidak ada di engine ini) dan model menurutinya → "No tool named … is
+ *  currently available" (bukti event live oc-audit-dir, 2/2 run mock memanggil
+ *  tool yang tidak ada). */
 const OC_SYSTEM_PROMPT =
   'You are a coding agent in Ubuntu 24.04 proot on the user\'s phone. ' +
   'Work folder: session project folder, or /sdcard/coding-sachet. ' +
@@ -263,9 +262,8 @@ function writeState(dir, st) {
  *  + provider gateway app (OpenAI-compatible) dengan model primer + executor
  *  terdaftar. XDG_CONFIG_HOME=<dir>, file di <dir>/opencode/opencode.json.
  *  [options] = field OpenAI-compatible terstruktur dari Settings (Konfigurasi
- *  JSON) — audit #1: dulu TIDAK PERNAH diterapkan engine oc (temperature dll.
- *  hanya jalan di engine legacy yang sudah dihapus). Kini diteruskan ke spec
- *  model OpenCode (model settings AI SDK): temperature/top_p/max_tokens. */
+ *  JSON) — temperature/top_p/max_tokens diteruskan ke spec model OpenCode
+ *  (model settings AI SDK). */
 function writeOpencodeConfig(dir, { provider, model, apiKey, executor, options }) {
   const models = { [model]: { name: model } };
   if (executor && executor !== model) models[executor] = { name: executor };
@@ -287,7 +285,7 @@ function writeOpencodeConfig(dir, { provider, model, apiKey, executor, options }
     // default OFF (bukti probe biner: "Enable the experimental todowrite
     // tool. Defaults to false."). Tanpa flag ini, prompt yang menyebut
     // todowrite memicu "Unknown tool" → putaran mati seperti insiden
-    // read_file engine legacy. `todoread` TIDAK ADA di v2.2.0 (0 hit di
+    // read_file yang tidak ada di engine ini. `todoread` TIDAK ADA di v2.2.0 (0 hit di
     // biner) → dihapus dari permission.
     experimental: { todo: true },
     permission: {
@@ -527,7 +525,7 @@ async function ensureServe({ apiKey, providerId, model, executor, workdir, optio
  *    session.execution.succeeded / failed    — terminal run
  *    session.error                           — terminal error
  *
- *  Kontrak output sama persis dengan pi-bridge / legacy: think, text, tool,
+ *  Kontrak output: think, text, tool,
  *  toolend, toolresult, message, usage, model, done, error. ChatEngine /
  *  UI TIDAK berubah. Varian OpenCode lain yang masih emits message.part.*
  *  diangani sebagai fallback. */
@@ -768,7 +766,7 @@ function waitAbortable(ms, signal) {
   });
 }
 
-/** Prompt untuk turn ini (sama semantik dengan pi-bridge.promptFor). */
+/** Prompt untuk turn ini. */
 function promptFor(messages, seen, fresh) {
   const tail = messages.slice(seen);
   const lastUser = [...tail].reverse().find((m) => m && m.role === 'user');
@@ -790,7 +788,7 @@ function promptFor(messages, seen, fresh) {
 
 // ---------------------------------------------------------------- API utama
 
-/** Satu run chat lewat engine OpenCode — kontrak sama dengan runPiChat. */
+/** Satu run chat lewat engine OpenCode. */
 async function runOcChat({ apiKey, providerId, model, executor, messages, options, signal, emit, workdir }) {
   if (!Array.isArray(messages)) throw new Error('messages wajib array');
   const wd = resolveWorkdir(workdir);

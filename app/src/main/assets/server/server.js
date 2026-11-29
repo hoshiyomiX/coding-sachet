@@ -405,11 +405,10 @@ async function route(req, res) {
       return sendJson(res, 400, { error: 'model dan messages wajib' });
     }
 
-    // Engine SATU-SATUNYA: OpenCode (owner order — engine Pi & legacy
-    // dihapus). Konfigurasi dual-model kunci "oc" di options; kunci asing
+    // Engine SATU-SATUNYA: OpenCode. Konfigurasi dual-model kunci "oc" di options; kunci asing
     // lain di options diteruskan sebagai settings model (temperature dll.).
     const ocDual = parseOcDualConfig(body.options) || null;
-    const legacyOptions = body.options && typeof body.options === 'object' && !Array.isArray(body.options)
+    const structuredOptions = body.options && typeof body.options === 'object' && !Array.isArray(body.options)
       ? Object.fromEntries(Object.entries(body.options).filter(([k]) => k !== 'oc'))
       : body.options;
     const ocReady = ocBundleAvailable();
@@ -440,7 +439,7 @@ async function route(req, res) {
     req.on('close', () => abort.abort());
 
     try {
-      // Engine oc adalah SATU-SATUNYA jalur chat (Pi & legacy dihapus).
+      // Engine oc adalah SATU-SATUNYA jalur chat.
       // Biner hilang (ABI tak didukung / ekstraksi gagal) = error jelas,
       // bukan fallback senyap.
       if (!ocReady) {
@@ -452,7 +451,7 @@ async function route(req, res) {
         model: (ocDual && ocDual.orchestrator) || body.model,
         executor: (ocDual && ocDual.executor) || null,
         messages: body.messages,
-        options: legacyOptions,
+        options: structuredOptions,
         workdir: typeof body.workdir === 'string' ? body.workdir.slice(0, 512) : undefined,
         signal: abort.signal,
         emit,

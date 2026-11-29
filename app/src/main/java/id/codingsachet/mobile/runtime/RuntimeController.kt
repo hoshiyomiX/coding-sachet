@@ -59,8 +59,7 @@ class RuntimeController(
         const val SERVER_JS_GUEST = "/opt/sachet/server.js"
         // Engine utama (opencode): biner di-vendor per-ABI (assets/opencode),
         // diekstrak ke sini + chmod +x. oc-bridge.js (server) yang men-spawn
-        // `opencode serve` per runtime — Fase 1 hanya menyiapkan biner+config.
-        // v7a tidak didukung opencode resmi → engine oc dilewati (fallback Pi).
+        // `opencode serve` per runtime.
         const val OC_VERSION = "2.4.2"
         const val OC_GUEST_DIR = "/opt/sachet/opencode"
         const val OC_GUEST_BIN = "/opt/sachet/opencode/bin/opencode"

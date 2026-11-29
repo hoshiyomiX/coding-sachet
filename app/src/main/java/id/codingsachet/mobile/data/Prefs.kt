@@ -74,9 +74,8 @@ class Prefs(ctx: Context) {
         set(v) = sp.edit().putBoolean("noSeccomp", v).apply()
 
     /** Engine utama /api/chat: OpenCode (oc-bridge.js) — SATU-SATUNYA
-     *  engine (Pi & legacy dihapus, owner order 2026-11-27). Pref ini
-     *  tinggal compatibility shim; server membaca env SACHET_ENGINE=oc
-     *  yang kini konstan. */
+     *  engine. Pref ini tinggal compatibility shim; server membaca env
+     *  SACHET_ENGINE=oc yang kini konstan. */
     var engineOc: Boolean
         get() = sp.getBoolean("engineOc", true)
         set(v) = sp.edit().putBoolean("engineOc", v).apply()

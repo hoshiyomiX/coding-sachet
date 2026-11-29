@@ -561,8 +561,8 @@ class ChatEngine(val session: Session) {
     fun continueRun(): Boolean {
         if (busy) return false
         // T-ML68 #2: allowText — jawaban terpotong (truncated mid-text) pun
-        // bisa dilanjutkan: server Pi melanjutkan sesinya dengan instruksi
-        // "[lanjutan]", engine legacy mengirim ulang history lengkap.
+        // bisa dilanjutkan: server melanjutkan sesinya dengan instruksi
+        // "[lanjutan]".
         if (!canContinueFromHistory(session.messages, allowText = true)) return false
         receivedAnything = false
         receivedDone = false
@@ -623,8 +623,7 @@ class ChatEngine(val session: Session) {
         // workflow/protocol/harness"): the default coding prompt carries the
         // TODO-file protocol (RENCANA.md), the syntax-gate contract and the
         // definition-of-done answer format. The server enforces the plan
-        // (agent.js todo-nudge) and the gate (tools.js syntaxGate) — this
-        // text tells the model the rules they follow.
+        // and the gate — this text tells the model the rules they follow.
         // T-ML40 (owner order sesi 28: "hemat token, fokus konteks,
         // persistent memory", analisa log 149.739 tok): environment
         // contract (python TIDAK ada — 3 putaran mati mencoba python3),
@@ -640,7 +639,7 @@ class ChatEngine(val session: Session) {
         // presentasi dinamis mengikuti bahasa pesan user terakhir — prompt
         // sistem & pengingat harness berbahasa Indonesia BUKAN sinyal bahasa
         // jawaban; (3) resume terputus/truncated dianker ke langkah RENCANA.md
-        // berikutnya (direktif [lanjutan harness] di agent.js).
+        // berikutnya (direktif [lanjutan harness]).
         val SYSTEM_PROMPT = """
             Kamu adalah agent coding yang berjalan di Ubuntu 24.04 (proot) pada HP pengguna.
             Folder kerja: folder proyek sesi ini (path lengkap ada di deskripsi tool bash),
@@ -682,7 +681,7 @@ class ChatEngine(val session: Session) {
             tag lalu isi ringkas (maks ~200 karakter) — tanpa tabel, tanpa paragraf panjang.
             Tag yang dipakai: [struktur] [keputusan] [uji] [jebakan] [fakta] [status].
             Contoh baris:
-            [struktur] src/agent.js: loop agent; tools.js: 6 tool; server.js: HTTP+SSE
+            [struktur] oc-bridge.js: engine OpenCode; server.js: HTTP+SSE
             [uji] node --test test/ (dari folder server) — 111 test hijau 2026-11-14
             [jebakan] python3 tidak ada di rootfs — jangan panggil, pakai node
             [status] 2026-11-14: rilis 1.0.46 terkirim, CI #46 hijau

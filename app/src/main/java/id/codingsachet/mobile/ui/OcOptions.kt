@@ -12,8 +12,8 @@ import kotlinx.serialization.json.put
  * Konfigurasi dual-model engine OpenCode (oc-bridge.js): orchestrator
  * merencanakan + memutuskan tool, executor mengambil alih putaran berikutnya
  * setelah putaran tool pertama (via POST /api/session/{id}/model di
- * oc-bridge.js). Kunci "oc" dipisahkan server dari options legacy — tidak
- * pernah bocor ke gateway.
+ * oc-bridge.js). Kunci "oc" dipisahkan server dari options terstruktur
+ * lain — tidak pernah bocor ke gateway.
  *
  * Aturan validasi (mirror parseDualConfig di oc-bridge.js, digandakan di
  * sisi app supaya kombinasi tak-valid tidak pernah dikirim — server tetap
