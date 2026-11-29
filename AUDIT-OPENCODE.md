@@ -146,9 +146,9 @@ Artefak: `app/src/main/assets/opencode/opencode-config.json` (di-emit `scripts/v
 - `SettingsScreen.kt`: DualModelRow orchestrator/executor untuk oc, sheet pemilihan model (reuse `PiModelSheet`), catatan provider berbeda.
 - `Strings.kt`: `engineOc`, `engineOcHint`, `ocDualModelSection`, `ocDualModelHint` (Id + En).
 
-### Re-berbench (pending)
-- Jalankan `scripts/oc-bench.js --engines oc --repeat 2` dengan `systemPrompt` aktif untuk mengukur pengurangan token vs baseline 10,314 tok/sukses.
-- Gate: tok/sukses harus turun ≥30% tanpa kalah signifikan kecepatan.
+### Re-berbench (selesai)
+- `scripts/oc-bench.js --engines oc --repeat 2`, provider ngodeai model ngodeai/glm-5.3-flash: 4/4 sukses, avgPtok 5.480 vs baseline 10.314 tok/sukses → pengurangan ≈47% (≥30% gate terpenuhi), avgLatency 23,8 s, 2 ronde/tugas, 1 tool call.
+- Artefak: /tmp/opencode/bench.log.
 
 ### Arsitekturnya sekarang (3 engine)
 | Engine | Status | Default | Catatan |
