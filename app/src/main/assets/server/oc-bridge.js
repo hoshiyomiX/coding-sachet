@@ -109,22 +109,33 @@ const APPEND_SYSTEM =
   '- If two consecutive rounds make no progress, stop exploring and report the blocker.';
 
 // Prompt fase EXECUTOR setelah handoff. Riwayat sesi (rencana orchestrator)
-// tersimpan server-side, jadi cukup instruksi peran eksekusi.
+// tersimpan server-side, jadi cukup instruksi peran eksekusi. Kalimat pembuka
+// menegaskan peran executor MENGGANTIKAN peran orchestrator (yang mungkin
+// masih terlihat di riwayat sesi) — mencegah peran rancu.
 const OC_CONTINUE_PROMPT =
-  'You are now the EXECUTOR. The orchestrator has analyzed the task and left ' +
-  'a numbered plan in the session history. Define what done means, then execute ' +
-  'the plan step by step: use tools (bash, read, write, edit, glob, grep, list) ' +
-  'for every step, batch independent commands into one call, verify by running ' +
-  'code, stop when the plan is complete and checks are green, and finish with a ' +
-  'short summary of what was done.';
+  'You are now the EXECUTOR. Any earlier ORCHESTRATOR-role instruction no ' +
+  'longer applies: from this turn you execute, you do not plan. The ' +
+  'orchestrator has left a numbered plan in the session history. Define what ' +
+  'done means, then execute the plan step by step: use tools (bash, read, ' +
+  'write, edit, glob, grep, list) for every step, batch independent commands ' +
+  'into one call, verify by running code, stop when the plan is complete and ' +
+  'checks are green, and finish with a short summary of what was done.';
 
-// Tambahan system prompt HANYA saat dual-model aktif: orchestrator = thinking
-// + planning, tidak menuntaskan tugas sendiri (executor yang mengeksekusi).
+// Peran ORCHESTRATOR (fase perencanaan saja). Disuntik ke prompt turn
+// orchestrator — BUKAN ke system prompt statis — agar executor (yang hanya
+// ganti model via /api/session/{id}/model) tidak ikut mewarisi "kamu
+// orchestrator, jangan eksekusi". SIGNAL RULE menjadikan sinyal handoff
+// deterministik: tugas butuh eksekusi ⇔ orchestrator memakai tool (read/
+// glob/grep/list/todo) ⇔ finish='tool-calls' → bridge menyerahkan ke executor.
 const OC_ORCH_ROLE =
-  ' DUAL-MODEL ROLE: you are the ORCHESTRATOR — think deeply, analyze the ' +
-  'context, and produce a concise numbered execution plan. Do not implement ' +
-  'the task yourself; an executor model will run all tools after you. Use ' +
-  'read-only tools only when needed to make the plan accurate.';
+  'DUAL-MODEL ROLE — you are the ORCHESTRATOR (planning turn only). Think ' +
+  'deeply, analyze the context, then output a concise numbered execution ' +
+  'plan. You do NOT implement; an EXECUTOR model runs all write/edit/bash/' +
+  'tool steps after you. SIGNAL RULE: if the task needs any file change, ' +
+  'command run, or multi-step work, you MUST call at least one tool (read/' +
+  'glob/grep/list/todo) while planning — that tool call hands the task to ' +
+  'the executor. Answer directly WITHOUT tools ONLY for pure questions ' +
+  '(no execution work).';
 
 /** System prompt ringkas yang *mengganti* prompt bawaan OpenCode (~4,8K tok
  *  baseline) agar biaya per-task turun (Path B, AUDIT-OPENCODE.md §10).
@@ -232,8 +243,11 @@ function writeOpencodeConfig(dir, { provider, model, apiKey, executor, options }
     // Path B: system prompt ringkas mengganti built-in OpenCode (~4,8K tok
     // baseline) → biaya per-task turun drastis. APPEND_SYSTEM masih dikirim
     // per-turn di prompt (non-fresh sesi) sebagai pelengkap bahasa+disiplin.
-    systemPrompt: OC_SYSTEM_PROMPT
-      + (executor && executor !== model ? OC_ORCH_ROLE : ''),
+    // Peran orchestrator TIDAK disimpan di system prompt statis — ia disuntik
+    // per-turn saat orchestrator berjalan (lihat runAttempt). Kalau disimpan
+    // di sini, executor — yang hanya diganti modelnya via /api/session/{id}/
+    // model — ikut mewarisi "kamu ORCHESTRATOR, jangan eksekusi" → peran rancu.
+    systemPrompt: OC_SYSTEM_PROMPT,
     permission: {
       bash: 'allow', edit: 'allow', write: 'allow', read: 'allow',
       list: 'allow', glob: 'allow', grep: 'allow', task: 'allow',
@@ -552,14 +566,18 @@ function translate(rec, st) {
         st.emit({ type: 'toolresult', msg: toolMsg });
         st.added.push(toolMsg);
       }
-      // Dual-model: fase perencanaan yang memakai tool = indikasi tugas
-      // eksekusi → tandai handoff; transisi sendiri dilakukan SETELAH run
+      // Dual-model: tool call pada fase ORCHESTRATOR = sinyal "tugas perlu
+      // eksekusi" (prompt peran mewajibkan orchestrator memakai tool saat
+      // tugas butuh kerja). Tandai handoff; transisi dilakukan SETELAH run
       // orchestrator selesai NATURAL (di runOcChat, bukan di sini).
+      // Dua flag beda makna: `executorHanded` = latch satu arah seumur run
+      // (mencegah tool-call milik EXECUTOR memicu handoff ulang);
+      // `handoffPending` = sinyal sementara yang dikonsumsi runOcChat.
       const finish = d.finish || d.rawFinish || '';
       if (finish === 'tool-calls' && st.dualExecutor && !st.executorHanded && !st.handoffPending) {
         st.executorHanded = true;
         st.handoffPending = true;
-        log.inf('oc', `dual-model: rencana orchestrator memakai tool — serahkan eksekusi ke ${st.dualExecutor} setelah run selesai`);
+        log.inf('oc', `dual-model: orchestrator memakai tool → serahkan eksekusi ke ${st.dualExecutor} setelah run selesai`);
       }
       break;
     }
@@ -769,7 +787,9 @@ async function runOcChat({ apiKey, providerId, model, executor, messages, option
         log.inf('oc', `model sesi direset ke orchestrator ${model} (sesi dipakai ulang)`);
     }
 
-    const prompt = promptFor(messages, fresh ? 0 : st.seen, fresh);
+    const prompt = dualExecutor
+      ? `${OC_ORCH_ROLE}\n\n${promptFor(messages, fresh ? 0 : st.seen, fresh)}`
+      : promptFor(messages, fresh ? 0 : st.seen, fresh);
     log.inf('oc', `prompt ${prompt.length}ch (history ${messages.length} msg, seen ${st.seen}${attempt > 1 ? `, percobaan ${attempt}` : ''})`);
     // Buka SSE SEBELUM prompt agar tidak ada event awal yang terlewat.
     // `let` + filter disimpan: pump reconnect SSE putus-awal (bukti v2.4.2).
@@ -944,7 +964,8 @@ async function runOcChat({ apiKey, providerId, model, executor, messages, option
         }
         // Fase executor: jalankan rencana sampai tuntas (riwayat tersimpan
         // server-side). handoffPending dibuang agar watchdog stuck fase ini
-        // bekerja normal.
+        // bekerja normal; executorHanded TETAP latch (tool-call executor tidak
+        // memicu handoff ulang).
         tstate.handoffPending = false;
         terminal = null; // terminal orchestrator bukan terminal run kita
         await sendPrompt(OC_CONTINUE_PROMPT);
@@ -1046,5 +1067,5 @@ module.exports = {
   ocBundleAvailable,
   parseDualConfig,
   killServe,
-  _internals: { canonicalMsg, hashPrefix, promptFor, writeOpencodeConfig, sanitizeModelSettings, isRetryableError, APPEND_SYSTEM, OC_SYSTEM_PROMPT, translate, newAcc, isTerminalEvent, terminalError, isBusyRejection, interruptSession, SILENCE_MS, TOOL_SILENCE_MS, FIRST_EVENT_MS, silenceBudget, openEventStream },
+  _internals: { canonicalMsg, hashPrefix, promptFor, writeOpencodeConfig, sanitizeModelSettings, isRetryableError, APPEND_SYSTEM, OC_SYSTEM_PROMPT, OC_ORCH_ROLE, OC_CONTINUE_PROMPT, translate, newAcc, isTerminalEvent, terminalError, isBusyRejection, interruptSession, SILENCE_MS, TOOL_SILENCE_MS, FIRST_EVENT_MS, silenceBudget, openEventStream },
 };

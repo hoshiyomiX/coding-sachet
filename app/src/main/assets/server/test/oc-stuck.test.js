@@ -8,10 +8,14 @@
 //      (bukan done palsu yang diam-diam)
 const { test, describe } = require('node:test');
 const assert = require('node:assert');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const { _internals } = require('../oc-bridge');
 const {
   translate, newAcc, isTerminalEvent, isRetryableError,
   isBusyRejection, SILENCE_MS, TOOL_SILENCE_MS, FIRST_EVENT_MS, silenceBudget,
+  OC_SYSTEM_PROMPT, OC_ORCH_ROLE, OC_CONTINUE_PROMPT, writeOpencodeConfig,
 } = _internals;
 
 describe('T-ML71 silence budget', () => {
@@ -110,5 +114,36 @@ describe('T-ML71 fase macet tanpa terminal', () => {
       translate({ type: 'session.usage.updated', data: { tokens: { input: 1, output: 2 } } }, st);
       translate({ type: 'session.execution.succeeded' }, st);
     });
+  });
+});
+
+describe('T-ML78 peran orchestrator vs executor (anti-rancu)', () => {
+  test('system prompt statis TIDAK mengandung peran orchestrator (executor tak mewarisinya)', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-role-'));
+    try {
+      writeOpencodeConfig(dir, {
+        provider: { label: 'ngodeai', baseUrl: 'https://llm.ngodeai.net/v1' },
+        model: 'ngodeai/ernie-5.5-flash-preview:free',
+        apiKey: 'k',
+        executor: 'ngodeai/glm-5.3-flash', // dual-model aktif
+      });
+      const spec = JSON.parse(fs.readFileSync(path.join(dir, 'opencode', 'opencode.json'), 'utf8'));
+      assert.strictEqual(spec.systemPrompt, OC_SYSTEM_PROMPT, 'systemPrompt = basis netral, bukan basis+peran');
+      assert.ok(!spec.systemPrompt.includes('ORCHESTRATOR'), 'peran orchestrator tidak boleh ada di system prompt');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('peran orchestrator mewajibkan tool untuk tugas eksekusi (sinyal handoff deterministik)', () => {
+    assert.ok(OC_ORCH_ROLE.includes('ORCHESTRATOR'), 'menyebut peran orchestrator');
+    assert.ok(/MUST call at least one tool/.test(OC_ORCH_ROLE), 'aturan sinyal: wajib tool untuk tugas eksekusi');
+    assert.ok(/WITHOUT tools ONLY for pure questions/.test(OC_ORCH_ROLE), 'jawab langsung tanpa tool hanya untuk tanya murni');
+    assert.ok(!OC_ORCH_ROLE.trim().startsWith(' '), 'teks peran berdiri sendiri (tidak menyisakan spasi awalan)');
+  });
+
+  test('peran executor MENGGANTIKAN peran orchestrator (menutup kontaminasi riwayat)', () => {
+    assert.ok(OC_CONTINUE_PROMPT.includes('EXECUTOR'), 'menyebut peran executor');
+    assert.ok(/no longer applies/.test(OC_CONTINUE_PROMPT), 'menegaskan peran orchestrator tidak lagi berlaku');
   });
 });
