@@ -1243,12 +1243,13 @@ private fun DualRoleModelPicker(isExecutor: Boolean, current: String, onPick: (S
     // karena model berbayar / mati. User tetap bisa mengganti via picker.
     var autoPicked by remember { mutableStateOf(false) }
     LaunchedEffect(models, current, autoPicked) {
-        if (autoPicked || models == null || models.isEmpty()) return@LaunchedEffect
+        val available = models ?: return@LaunchedEffect
+        if (autoPicked || available.isEmpty()) return@LaunchedEffect
         val curOkFree = current.isNotBlank() &&
             ModelStatus.isFree(provider, current) &&
             ModelStatus.stateOf(provider.id, current) == ModelStatus.State.OK
         if (!curOkFree) {
-            ModelStatus.pickFreeAvailable(provider, models)?.let { picked ->
+            ModelStatus.pickFreeAvailable(provider, available)?.let { picked ->
                 autoPicked = true
                 onPick(picked)
             }
