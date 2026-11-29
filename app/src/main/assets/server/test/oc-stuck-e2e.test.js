@@ -247,10 +247,9 @@ describe('T-ML71 E2E flow', () => {
         const sid = st.sid;
         await sleep(40);
         // Putuskan SEMUA listener SSE (simulasi idle close v2.4.2). Event
-        // dikirim SETELAH reconnect — di bawah kita menunggu run selesai;
-        // jadwal kirim: destroy t+40ms, kirim ulang t+1000ms (reconnect
-        // biasanya terpasang saat silence timer 700ms memicu putus-deteksi).
-        const t0 = Date.now();
+        // dikirim SETELAH reconnect — jadwal: destroy t+40ms, kirim ulang
+        // t+1000ms (reconnect biasanya terpasang saat silence timer 700ms
+        // memicu putus-deteksi).
         for (const r of Array.from(st.listeners)) r.destroy();
         await sleep(960);
         // …lalu kirim event: reconnect sudah terbuka, event tetap sampai.
@@ -262,5 +261,78 @@ describe('T-ML71 E2E flow', () => {
     const { events } = await runChat(port);
     srv.close();
     assert.deepStrictEqual(events.map((e) => e.type), ['text', 'message', 'done'], 'run pulih via reconnect, tidak gagal');
+  });
+
+  // (Audit rancu 2026-11-29, pola hang logcat 144758/151104): orchestrator
+  // memakai tool (handoff tersimpan) lalu MACET tanpa terminal — dulu blok
+  // stuck dilewati karena syarat `!handoffPending` → done PALSU. Kini error
+  // terlihat + interrupt zombie.
+  test('G: stuck ber-handoff (finish=tool-calls lalu diam) → error terlihat, BUKAN done palsu', async () => {
+    const { srv, emit, state, port } = await mockServe((_, st, res) => {
+      res.writeHead(200); res.end();
+      (async () => {
+        const sid = st.sid;
+        await sleep(40);
+        emit({ type: 'session.tool.called', data: { sessionID: sid, assistantMessageID: 'a1', id: 't1', name: 'read', input: { path: 'a.js' } } });
+        emit({ type: 'session.tool.succeeded', data: { sessionID: sid, assistantMessageID: 'a1', id: 't1', output: 'isi' } });
+        emit({ type: 'session.step.ended', data: { sessionID: sid, assistantMessageID: 'a1', text: 'rencana siap', finish: 'tool-calls' } });
+        // TIDAK ADA terminal — orchestrator macet setelah rencana.
+      })();
+    });
+    const { events } = await runChat(port, { executor: 'm-exec' });
+    srv.close();
+    assert.strictEqual(state.interrupted, 1, 'run zombie orchestrator di-interrupt');
+    const err = events.find((e) => e.type === 'error');
+    assert.ok(err, 'error TERLIHAT (dulu: done palsu, fase executor tak pernah jalan)');
+    assert.match(err.message, /macet|berhenti di tengah/);
+    assert.strictEqual(state.models || 0, 0, 'switch executor TIDAK dijalankan saat run macet');
+    assert.ok(events[events.length - 1].type === 'done', 'stream tetap ditutup rapi');
+  });
+
+  // (Audit rancu 2026-11-29) Switch model ke executor GAGAL → run dilanjutkan
+  // orchestrator; prompt fase eksekusi harus NETRAL (bukan "kamu EXECUTOR"
+  // yang bertolak belakang dengan peran orchestrator di riwayat sesi).
+  test('H: switch executor gagal → fase eksekusi jalan dengan prompt NETRAL (bukan prompt executor)', async () => {
+    const seenPrompts = [];
+    let phase = 0;
+    let failModel = true; // endpoint /model selalu 500 → switch gagal
+    const { srv, emit, state, port } = await mockServe((body, st, res) => {
+      const isExec = phase === 1;
+      res.writeHead(200); res.end();
+      (async () => {
+        const sid = st.sid;
+        await sleep(40);
+        if (!isExec) {
+          phase = 1;
+          seenPrompts.push(body.text || '');
+          emit({ type: 'session.tool.called', data: { sessionID: sid, assistantMessageID: 'a1', id: 't1', name: 'read', input: {} } });
+          emit({ type: 'session.tool.succeeded', data: { sessionID: sid, assistantMessageID: 'a1', id: 't1', output: 'isi' } });
+          emit({ type: 'session.step.ended', data: { sessionID: sid, assistantMessageID: 'a1', text: 'rencana siap', finish: 'tool-calls' } });
+          emit({ type: 'session.execution.succeeded', data: { sessionID: sid } });
+        } else {
+          seenPrompts.push(body.text || '');
+          emit({ type: 'session.text.delta', data: { sessionID: sid, assistantMessageID: 'a2', delta: 'tuntas' } });
+          emit({ type: 'session.step.ended', data: { sessionID: sid, assistantMessageID: 'a2', text: 'tuntas', finish: 'stop' } });
+          emit({ type: 'session.execution.succeeded', data: { sessionID: sid } });
+        }
+      })();
+    });
+    // Sisipkan penanganan /model 500 di depan listener asli server.
+    const listeners = srv.listeners('request').slice();
+    srv.removeAllListeners('request');
+    srv.on('request', (req, res) => {
+      if (failModel && req.method === 'POST' && req.url.match(/\/api\/session\/[^/]+\/model$/)) {
+        res.writeHead(500); res.end('boom'); return;
+      }
+      for (const l of listeners) l(req, res);
+    });
+    const { events } = await runChat(port, { executor: 'm-exec' });
+    srv.close();
+    assert.strictEqual(events.filter((e) => e.type === 'model').length, 0, 'tanpa event model/executor (switch gagal)');
+    assert.ok(seenPrompts.length >= 2, 'fase eksekusi tetap berjalan (degradasi, bukan gagal)');
+    const execPrompt = seenPrompts[seenPrompts.length - 1];
+    assert.ok(!execPrompt.includes('EXECUTOR'), 'prompt fase eksekusi NETRAL saat orchestrator yang jalan');
+    assert.ok(!events.some((e) => e.type === 'error'), 'degradasi bukan kegagalan run');
+    assert.deepStrictEqual(events[events.length - 1].type, 'done');
   });
 });

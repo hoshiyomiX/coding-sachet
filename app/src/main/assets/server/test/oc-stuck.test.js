@@ -15,7 +15,7 @@ const { _internals } = require('../oc-bridge');
 const {
   translate, newAcc, isTerminalEvent, isRetryableError,
   isBusyRejection, SILENCE_MS, TOOL_SILENCE_MS, FIRST_EVENT_MS, silenceBudget,
-  OC_SYSTEM_PROMPT, OC_ORCH_ROLE, OC_CONTINUE_PROMPT, writeOpencodeConfig,
+  OC_SYSTEM_PROMPT, OC_ORCH_ROLE, OC_CONTINUE_PROMPT, OC_FALLBACK_PROMPT, writeOpencodeConfig,
 } = _internals;
 
 describe('T-ML71 silence budget', () => {
@@ -145,5 +145,15 @@ describe('T-ML78 peran orchestrator vs executor (anti-rancu)', () => {
   test('peran executor MENGGANTIKAN peran orchestrator (menutup kontaminasi riwayat)', () => {
     assert.ok(OC_CONTINUE_PROMPT.includes('EXECUTOR'), 'menyebut peran executor');
     assert.ok(/no longer applies/.test(OC_CONTINUE_PROMPT), 'menegaskan peran orchestrator tidak lagi berlaku');
+  });
+
+  test('prompt executor tidak ber premise palsu "rencana pasti ada" (tool call ≠ rencana bernomor)', () => {
+    assert.ok(/follow it if present|otherwise/.test(OC_CONTINUE_PROMPT), 'rencana bersifat kondisional, tidak diklaim pasti ada');
+  });
+
+  test('prompt fallback netral — tanpa klaim peran executor (switch gagal ≠ orchestrator jadi executor)', () => {
+    assert.ok(!OC_FALLBACK_PROMPT.includes('EXECUTOR'), 'tidak menyebut peran executor');
+    assert.ok(!OC_FALLBACK_PROMPT.includes('ORCHESTRATOR'), 'tidak menyebut peran orchestrator');
+    assert.ok(/Continue the current task/.test(OC_FALLBACK_PROMPT), 'instruksi lanjut kerja yang netral');
   });
 });

@@ -115,11 +115,27 @@ const APPEND_SYSTEM =
 const OC_CONTINUE_PROMPT =
   'You are now the EXECUTOR. Any earlier ORCHESTRATOR-role instruction no ' +
   'longer applies: from this turn you execute, you do not plan. The ' +
-  'orchestrator has left a numbered plan in the session history. Define what ' +
-  'done means, then execute the plan step by step: use tools (bash, read, ' +
-  'write, edit, glob, grep, list) for every step, batch independent commands ' +
-  'into one call, verify by running code, stop when the plan is complete and ' +
-  'checks are green, and finish with a short summary of what was done.';
+  'session history holds the orchestrator\'s analysis and, when the task ' +
+  'needs execution work, a numbered plan — follow it if present, otherwise ' +
+  'complete the task directly. Define what done means, then execute step ' +
+  'by step: use tools (bash, read, write, edit, glob, grep, list) for ' +
+  'every step, batch independent commands into one call, verify by ' +
+  'running code, stop when the plan is complete and checks are green, and ' +
+  'finish with a short summary of what was done.';
+
+// Degradasi terkendali (audit rancu 2026-11-29): switch model ke executor
+// GAGAL (HTTP error / jaringan) → run dilanjutkan oleh model ORCHESTRATOR
+// yang masih terpasang di sesi. Prompt ini NETRAL — tanpa klaim peran
+// executor — agar model tidak menerima dua peran bertolak belakang
+// ("kamu orchestrator, jangan eksekusi" di riwayat vs "kamu executor" di
+// prompt). Model orchestrator punya tool yang sama; ia bisa menuntaskan
+// rencananya sendiri.
+const OC_FALLBACK_PROMPT =
+  'Continue the current task to completion. If the session history holds ' +
+  'a numbered plan, execute it step by step; otherwise complete the task ' +
+  'directly. Use tools (bash, read, write, edit, glob, grep, list) for ' +
+  'every step, batch independent commands into one call, verify by ' +
+  'running code, and finish with a short summary of what was done.';
 
 // Peran ORCHESTRATOR (fase perencanaan saja). Disuntik ke prompt turn
 // orchestrator — BUKAN ke system prompt statis — agar executor (yang hanya
@@ -573,7 +589,10 @@ function translate(rec, st) {
       // Dua flag beda makna: `executorHanded` = latch satu arah seumur run
       // (mencegah tool-call milik EXECUTOR memicu handoff ulang);
       // `handoffPending` = sinyal sementara yang dikonsumsi runOcChat.
-      const finish = d.finish || d.rawFinish || '';
+      // Normalisasi finish reason: OpenCode v2.2.0 mengirim `finish:"tool-calls"`
+      // + `rawFinish:"tool_calls"`; varian lain bisa hanya `tool_calls`
+      // (underscore). Sinyal handoff tidak boleh rancu oleh beda penulisan.
+      const finish = (d.finish || d.rawFinish || '').replace(/_/g, '-');
       if (finish === 'tool-calls' && st.dualExecutor && !st.executorHanded && !st.handoffPending) {
         st.executorHanded = true;
         st.handoffPending = true;
@@ -954,22 +973,28 @@ async function runOcChat({ apiKey, providerId, model, executor, messages, option
       // (indikasi tugas eksekusi), switch model ke executor lalu re-prompt agar
       // executor menjalankan SELURUH rencana (read/write/tool/terminal).
       if (tstate.handoffPending && dualExecutor && terminal && terminal.type !== 'error') {
+        let switchOk = false;
         const mr = await ocRequest(port, password, 'POST', `/api/session/${sid}/model`,
           { model: { providerID: OC_PROVIDER_ID, id: dualExecutor } }, 15000);
         if (mr.status !== 204 && mr.status !== 200)
           log.wrn('oc', `switch model executor gagal: HTTP ${mr.status} ${mr.body.slice(0, 120)}`);
         else {
+          switchOk = true;
           log.inf('oc', `dual-model: model sesi → executor ${dualExecutor} (eksekusi rencana)`);
           emit({ type: 'model', model: dualExecutor, role: 'executor' });
         }
-        // Fase executor: jalankan rencana sampai tuntas (riwayat tersimpan
+        // Fase eksekusi: jalankan rencana sampai tuntas (riwayat tersimpan
         // server-side). handoffPending dibuang agar watchdog stuck fase ini
         // bekerja normal; executorHanded TETAP latch (tool-call executor tidak
         // memicu handoff ulang).
         tstate.handoffPending = false;
         terminal = null; // terminal orchestrator bukan terminal run kita
-        await sendPrompt(OC_CONTINUE_PROMPT);
-        await runPhase(OC_CONTINUE_PROMPT);
+        // (Audit rancu 2026-11-29) Switch GAGAL → yang jalan tetap orchestrator;
+        // jangan beri prompt "kamu EXECUTOR" — pakai prompt netral.
+        const execPrompt = switchOk ? OC_CONTINUE_PROMPT : OC_FALLBACK_PROMPT;
+        if (!switchOk) log.wrn('oc', 'switch executor gagal — fase eksekusi jalan di orchestrator dengan prompt netral (bukan prompt executor)');
+        await sendPrompt(execPrompt);
+        await runPhase(execPrompt);
       }
 
       // T-ML71: fase berakhir TANPA terminal event = run macet (silence/timeout
@@ -979,12 +1004,16 @@ async function runOcChat({ apiKey, providerId, model, executor, messages, option
       // manual. Sekarang: interrupt zombie, buang sesi setengah jalan, dan
       // laporkan error TERLIHAT (app menawarkan Lanjutkan bila ada pekerjaan
       // yang sudah tersimpan) — stuck tidak lagi butuh campur tangan manusia.
-      if (!terminal && !tstate.handoffPending) {
-        // RECONNECT menyelamatkan: bila fase memang sudah menghasilkan
-        // terminal (event datang SETELAH silence resolve — bukti test F:
-        // step.ended + execution.succeeded tiba saat interrupt jalan),
-        // tunggu sebentar event yang masih di aliran SSE (reconnect sudah
-        // dipasang) sebelum menyatakan macet.
+      // RECONNECT menyelamatkan: bila fase memang sudah menghasilkan
+      // terminal (event datang SETELAH silence resolve — bukti test F:
+      // step.ended + execution.succeeded tiba saat interrupt jalan),
+      // tunggu sebentar event yang masih di aliran SSE (reconnect sudah
+      // dipasang) sebelum menyatakan macet.
+      // (Audit rancu 2026-11-29) `tstate.handoffPending` IKUT diizinkan:
+      // orchestrator macet SETELAH finish=tool-calls (handoff tersimpan,
+      // terminal tak pernah datang — pola hang logcat 144758/151104) tidak
+      // boleh jatuh ke done palsu di bawah.
+      if (!terminal) {
         for (let i = 0; i < 12 && !terminal; i++) {
           await waitAbortable(250, signal);
           while (consumed < stream.events.length && !terminal) {
@@ -1000,7 +1029,7 @@ async function runOcChat({ apiKey, providerId, model, executor, messages, option
           if (terminal) break;
         }
       }
-      if (!terminal && !tstate.handoffPending) {
+      if (!terminal) {
         await interruptSession(port, password, sid);
         st.sid = ''; // sesi setengah jalan tidak dipercaya → turn berikutnya sesi baru
         // T-ML71: error di-EMIT (bukan throw) agar app menerima error + done
@@ -1067,5 +1096,5 @@ module.exports = {
   ocBundleAvailable,
   parseDualConfig,
   killServe,
-  _internals: { canonicalMsg, hashPrefix, promptFor, writeOpencodeConfig, sanitizeModelSettings, isRetryableError, APPEND_SYSTEM, OC_SYSTEM_PROMPT, OC_ORCH_ROLE, OC_CONTINUE_PROMPT, translate, newAcc, isTerminalEvent, terminalError, isBusyRejection, interruptSession, SILENCE_MS, TOOL_SILENCE_MS, FIRST_EVENT_MS, silenceBudget, openEventStream },
+  _internals: { canonicalMsg, hashPrefix, promptFor, writeOpencodeConfig, sanitizeModelSettings, isRetryableError, APPEND_SYSTEM, OC_SYSTEM_PROMPT, OC_ORCH_ROLE, OC_CONTINUE_PROMPT, OC_FALLBACK_PROMPT, translate, newAcc, isTerminalEvent, terminalError, isBusyRejection, interruptSession, SILENCE_MS, TOOL_SILENCE_MS, FIRST_EVENT_MS, silenceBudget, openEventStream },
 };
