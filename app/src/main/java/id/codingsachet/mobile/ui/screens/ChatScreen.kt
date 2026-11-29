@@ -1079,7 +1079,7 @@ private fun LiveBubble(l: LiveTurn, onResume: () -> Unit = {}) {
             Text(
                 "${s.rateLimitWaiting} (${it}s)",
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.tertiary,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 4.dp),
             )
         }
@@ -1092,7 +1092,7 @@ private fun LiveBubble(l: LiveTurn, onResume: () -> Unit = {}) {
             Text(
                 "${s.reconnecting} ${l.reconnectTo ?: "gateway"} ($it/${l.reconnectMax ?: 3})…",
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.tertiary,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 4.dp),
             )
         }
@@ -1103,7 +1103,7 @@ private fun LiveBubble(l: LiveTurn, onResume: () -> Unit = {}) {
             Text(
                 s.serverRestarting,
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.tertiary,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 4.dp),
             )
         }

@@ -45,10 +45,11 @@ function mockServe(handlers) {
         res.end(JSON.stringify({ data: { id: state.sid } }));
         return;
       }
-      const m = url.match(/^\/api\/session\/[^/]+\/(prompt|interrupt|model)$/);
+      const m = url.match(/^\/api\/session\/[^/]+\/(prompt|interrupt|model|agent)$/);
       if (m) {
         if (m[1] === 'interrupt') { state.interrupted++; res.writeHead(200); res.end(); return; }
         if (m[1] === 'model') { state.models = (state.models || 0) + 1; res.writeHead(204); res.end(); return; }
+        if (m[1] === 'agent') { state.agents = (state.agents || 0) + 1; res.writeHead(204); res.end(); return; }
         handlers(JSON.parse(body || '{}'), state, res);
         return;
       }
@@ -206,6 +207,7 @@ describe('T-ML71 E2E flow', () => {
     srv.close();
     assert.strictEqual(state.interrupted, 0, 'run orchestrator TIDAK di-interrupt (selesai natural)');
     assert.strictEqual(state.models, 1, 'switch model ke executor tepat 1x setelah run selesai');
+    assert.strictEqual(state.agents, 1, 'switch agent ke executor tepat 1x setelah run selesai (T-ML82)');
     assert.ok(events.some((e) => e.type === 'model' && e.role === 'executor'), 'event model/executor ter-emit');
     const types = events.map((e) => e.type);
     assert.deepStrictEqual(types, ['think', 'tool', 'toolend', 'message', 'toolresult', 'model', 'tool', 'toolend', 'message', 'toolresult', 'done']);

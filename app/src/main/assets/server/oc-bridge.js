@@ -107,76 +107,78 @@ const APPEND_SYSTEM =
   '- Keep conversational answers short. Write code carefully but concisely; do not restate file contents in the reply.\n' +
   '- If two consecutive rounds make no progress, stop exploring and report the blocker.';
 
-// Prompt fase EXECUTOR setelah handoff. Riwayat sesi (rencana orchestrator)
-// tersimpan server-side, jadi cukup instruksi peran eksekusi. Kalimat pembuka
-// menegaskan peran executor MENGGANTIKAN peran orchestrator (yang mungkin
-// masih terlihat di riwayat sesi) — mencegah peran rancu.
-// Prompt fase EXECUTOR setelah handoff. Rencana TERSIMPAN DI FILE:
-// orchestrator menulis RENCANA.md di folder kerja, executor membacanya —
-// kontrak antar-model lewat artefak, bukan hanya riwayat sesi. Kalimat
-// pembuka menegaskan peran executor MENGGANTIKAN peran orchestrator.
-// Anti-lonjakan (bukti run 2026-11-29: executor "malah push commit"):
-// commit/push HANYA bila user minta eksplisit; tanda langkah selesai di
-// RENCANA.md mencegah executor melewat/mengerjakan ulang langkah.
-const OC_CONTINUE_PROMPT =
-  'You are now the EXECUTOR. Any earlier ORCHESTRATOR-role instruction no ' +
-  'longer applies: from this turn you execute, you do not plan. Read ' +
-  'RENCANA.md in the work folder — the numbered plan the ORCHESTRATOR ' +
-  'wrote for you (if the file is missing, derive the task from the ' +
-  'session history and write RENCANA.md first). Define what done means, ' +
-  'then execute the plan step by step: for every step use tools (bash, ' +
-  'read, write, edit, glob, grep, list), batch independent commands into ' +
-  'one call, and verify by running code. Mark each step done in ' +
-  'RENCANA.md via the todowrite tool as you complete it — never skip or ' +
-  'reorder steps. Do NOT ' +
-  'commit or push unless the user explicitly asked for it in this task. ' +
-  'Stop when every step in RENCANA.md is done and checks are green, and ' +
-  'finish with a short summary of what was done.';
+// T-ML82 (fix sesi terhenti 2026-11-29): dual-model handling PINDAH KE
+// HARNESS — peran orchestrator/executor hidup sebagai dua AGENT opencode
+// (OC_AGENTS di bawah, ditulis ke opencode.json) dan disetel per-fase via
+// API `POST /api/session/:id/agent` (session.switchAgent: "Switch the agent
+// used by subsequent provider turns"). DULU: peran disuntik ke teks prompt
+// per-turn (OC_ORCH_ROLE di depan pesan user, OC_CONTINUE_PROMPT setelah
+// handoff) → instruksi ganda "kamu orchestrator, jangan eksekusi" DAN "kamu
+// executor, eksekusi sekarang" bertabrakan DALAM SATU histori pesan —
+// bukti lapangan: sesi terhenti menunggu instruksi eksekusi RENCANA.md
+// (executor menolak bergerak tanpa perintah eksplisit; orchestrator-lama
+// masih "memegang" peran di riwayat). KINI: prompt per-turn kembali MURNI
+// (hanya APPEND_SYSTEM + konteks user, lihat promptFor), peran hidup di
+// system-prompt harness per agent — executor menerima SATU peran koheren
+// sejak token pertama. Kontrak antar-model tetap via artefak RENCANA.md.
+// Degradasi terkendali: switch agent/model GAGAL → run dilanjutkan dengan
+// agent "build" bawaan (netral, prompt bawaan OpenCode + APPEND_SYSTEM).
+const OC_AGENT_ORCH = 'sachet-orchestrator';
+const OC_AGENT_EXEC = 'sachet-executor';
 
-// Degradasi terkendali (audit rancu 2026-11-29): switch model ke executor
-// GAGAL (HTTP error / jaringan) → run dilanjutkan oleh model ORCHESTRATOR
-// yang masih terpasang di sesi. Prompt ini NETRAL — tanpa klaim peran
-// executor — agar model tidak menerima dua peran bertolak belakang
-// ("kamu orchestrator, jangan eksekusi" di riwayat vs "kamu executor" di
-// prompt). Model orchestrator punya tool yang sama; ia bisa menuntaskan
-// rencananya sendiri.
-const OC_FALLBACK_PROMPT =
-  'Continue the current task to completion. Read RENCANA.md in the work ' +
-  'folder if present and execute its numbered steps; otherwise complete ' +
-  'the task directly. Use tools (bash, read, write, edit, glob, grep, ' +
-  'list) for every step, batch independent commands into one call, ' +
-  'verify by running code, do not commit or push unless the user ' +
-  'explicitly asked, and finish with a short summary of what was done.';
-
-// Peran ORCHESTRATOR (fase perencanaan saja). Disuntik ke prompt turn
-// orchestrator — BUKAN ke system prompt statis — agar executor (yang hanya
-// ganti model via /api/session/{id}/model) tidak ikut mewarisi "kamu
-// orchestrator". Kontrak peran BERBAS ARTEFAK (bukti run 2026-11-29:
-// orchestrator "justru editing implementasi", executor "malah push
-// commit"): orchestrator adalah OTAK yang menulis rencana lengkap ke
-// RENCANA.md (satu-satunya write yang diizinkan); implementasi, edit
-// source, commit, push = DILARANG. SIGNAL RULE tetap deterministik:
-// write RENCANA.md ⇔ finish='tool-calls' ⇔ bridge menyerahkan ke executor.
+// Peran ORCHESTRATOR — system prompt agent harness (bukan teks pesan).
+// Kontrak peran BERBAS ARTEFAK (bukti run 2026-11-29: orchestrator "justru
+// editing implementasi", executor "malah push commit"): orchestrator adalah
+// OTAK yang menulis rencana lengkap ke RENCANA.md (satu-satunya write yang
+// diizinkan); implementasi, edit source, commit, push = DILARANG.
+// SIGNAL RULE deterministik: write RENCANA.md ⇔ finish='tool-calls' ⇔
+// bridge menyerahkan ke executor (switchAgent + switchModel).
 const OC_ORCH_ROLE =
-  'DUAL-MODEL ROLE — you are the ORCHESTRATOR (planning turn only): the ' +
-  'brain that designs the plan; an EXECUTOR model does all implementation ' +
-  'after you. Analyze the context deeply (read/glob/grep/list for context ' +
-  'as needed), then WRITE a complete numbered execution plan to ' +
-  'RENCANA.md in the work folder with the write tool: concrete checklist ' +
-  'steps (files to change, commands to run, expected results, how to ' +
-  'verify each step). Writing RENCANA.md is your ONLY allowed write — ' +
-  'never implement, never edit source files, never run bash, never ' +
-  'commit or push. SIGNAL RULE: you MUST call at least one tool (write for ' +
-  'RENCANA.md, plus read/glob/grep/list for context) while ' +
-  'planning — that tool call hands the task to the executor. Answer ' +
-  'directly WITHOUT tools ONLY for pure questions (no execution work).';
+  'DUAL-MODEL ROLE — you are the ORCHESTRATOR (planning only): the brain ' +
+  'that designs the plan; an EXECUTOR agent does all implementation after ' +
+  'you. Analyze the context deeply (read/glob/grep/list for context as ' +
+  'needed), then WRITE a complete numbered execution plan to RENCANA.md in ' +
+  'the work folder with the write tool: concrete checklist steps (files to ' +
+  'change, commands to run, expected results, how to verify each step). ' +
+  'Writing RENCANA.md is your ONLY allowed write — never implement, never ' +
+  'edit source files, never run bash, never commit or push. SIGNAL RULE: ' +
+  'you MUST call at least one tool (write for RENCANA.md, plus ' +
+  'read/glob/grep/list for context) while planning — that tool call hands ' +
+  'the task to the executor. Answer directly WITHOUT tools ONLY for pure ' +
+  'questions (no execution work).';
 
-/** System prompt ringkas yang *mengganti* prompt bawaan OpenCode (~4,8K tok
- *  baseline) agar biaya per-task turun (Path B, AUDIT-OPENCODE.md §10).
- *  Dipakai sebagai `systemPrompt` di opencode.json. Bahasa Inggris (OpenCode
- *  lebih stabil dengan instruksi Inggris), inti protokol coding saja.
+// Peran EXECUTOR — system prompt agent harness. Satu peran koheren sejak
+// token pertama; tidak ada lagi instruksi orchestrator yang menempel di
+// riwayat. Executor membaca RENCANA.md dan menjalankannya sampai tuntas.
+const OC_EXEC_ROLE =
+  'You are the EXECUTOR in a dual-model setup: an ORCHESTRATOR agent ' +
+  'already wrote a numbered execution plan to RENCANA.md in the work ' +
+  'folder. Read RENCANA.md first (if it is missing, derive the task from ' +
+  'the conversation and write RENCANA.md yourself, then follow it). ' +
+  'Define what done means, then execute the plan step by step: for every ' +
+  'step use tools (bash, read, write, edit, glob, grep, list), batch ' +
+  'independent commands into one call, and verify by running code. Mark ' +
+  'each step done in RENCANA.md via the todowrite tool as you complete it ' +
+  '— never skip or reorder steps. Do NOT commit or push unless the user ' +
+  'explicitly asked for it in this task. Stop when every step in ' +
+  'RENCANA.md is done and checks are green, and finish with a short ' +
+  'summary of what was done.';
+
+/** Definisi agent harness untuk opencode.json — kunci `agent` (config
+ *  AgentConfig v2.2.0: prompt/mode/permission; prompt agent menjadi system
+ *  prompt turn via agent.system — diverifikasi di biner: `system:[agent.system
+ *  ?? buildPrompt(tools)]`). Mode "primary" + tanpa model = model sesi yang
+ *  aktif dipakai (bridge mengganti model via /api/session/{id}/model).
+ *  Basis netral (OC_SYSTEM_PROMPT) disusul peran spesifik — SATU system
+ *  prompt koheren per fase, bukan dua peran bertabrakan di histori pesan. */
+/** T-ML82: system prompt ringkas netral — BASIS peran untuk agent harness,
+ *  bukan lagi field `systemPrompt` config (field itu tidak ada di skema
+ *  v2.2.0 — dulu ditulis tapi diabaikan engine). Kini teks ini jadi PREFIK
+ *  prompt kedua agent harness (orchestrator + executor) sehingga aturan
+ *  lingkungan + protokol coding selalu hidup di system prompt turn
+ *  (agent.system), disusul peran spesifik.
  *  PENTING (audit #1, 2026-11-27): daftar tool HARUS nama tool OpenCode
- *  yang sebenarnya (bash/read/write/edit/glob/grep/list/webfetch/todo) —
+ *  yang sebenarnya (bash/read/write/edit/glob/grep/list/webfetch/todowrite) —
  *  prompt lama menyebut read_file/read_lines/write_file/list_dir (tool yang
  *  tidak ada di engine ini) dan model menurutinya → "No tool named … is
  *  currently available" (bukti event live oc-audit-dir, 2/2 run mock memanggil
@@ -194,6 +196,19 @@ const OC_SYSTEM_PROMPT =
   'Do not claim done while RENCANA.md has open steps. Run the real check before reporting done; ' +
   'report command + outcome in one line; stop when green. Report BLOCKED only after a genuine fix attempt fails. ' +
   'Stop when the requested scope is done; do not expand it. Do not commit or push unless asked; stage files by name.';
+
+const OC_AGENTS = {
+  [OC_AGENT_ORCH]: {
+    prompt: `${OC_SYSTEM_PROMPT}\n\n${OC_ORCH_ROLE}`,
+    mode: 'primary',
+    description: 'Planning-only orchestrator: writes RENCANA.md, never implements.',
+  },
+  [OC_AGENT_EXEC]: {
+    prompt: `${OC_SYSTEM_PROMPT}\n\n${OC_EXEC_ROLE}`,
+    mode: 'primary',
+    description: 'Execution executor: runs the RENCANA.md plan to completion.',
+  },
+};
 
 /** Apakah biner opencode tersedia di guest (dipakai server.js memilih rute +
  *  /health). */
@@ -276,11 +291,14 @@ function writeOpencodeConfig(dir, { provider, model, apiKey, executor, options }
     // Path B: system prompt ringkas mengganti built-in OpenCode (~4,8K tok
     // baseline) → biaya per-task turun drastis. APPEND_SYSTEM masih dikirim
     // per-turn di prompt (non-fresh sesi) sebagai pelengkap bahasa+disiplin.
-    // Peran orchestrator TIDAK disimpan di system prompt statis — ia disuntik
-    // per-turn saat orchestrator berjalan (lihat runAttempt). Kalau disimpan
-    // di sini, executor — yang hanya diganti modelnya via /api/session/{id}/
-    // model — ikut mewarisi "kamu ORCHESTRATOR, jangan eksekusi" → peran rancu.
-    systemPrompt: OC_SYSTEM_PROMPT,
+    // T-ML82: systemPrompt HAPUS dari spec — field itu TIDAK ADA di skema
+    // config v2.2.0 (diverifikasi probe biner: Config.Info tanpa systemPrompt;
+    // DULU diabaikan diam-diam oleh engine, jadi prompt bawaan OpenCode yang
+    // panjang tetap jalan + peran dual-model hanya bisa via suntikan teks
+    // pesan → instruksi ganda). Peran sekarang hidup di agent harness: kunci
+    // `agent` (AgentConfig resmi: prompt/mode) — prompt agent menjadi system
+    // prompt turn (agent.system) dan disetel per-fase via /api/session/{id}/agent.
+    agent: OC_AGENTS,
     // (Audit artefak 2026-11-29) `todowrite` = tool EKSPERIMENTAL v2.2.0 —
     // default OFF (bukti probe biner: "Enable the experimental todowrite
     // tool. Defaults to false."). Tanpa flag ini, prompt yang menyebut
@@ -292,8 +310,7 @@ function writeOpencodeConfig(dir, { provider, model, apiKey, executor, options }
       bash: 'allow', edit: 'allow', write: 'allow', read: 'allow',
       list: 'allow', glob: 'allow', grep: 'allow', task: 'allow',
       webfetch: 'allow', todowrite: 'allow',
-    },
-    provider: {
+    },    provider: {
       [OC_PROVIDER_ID]: {
         npm: '@ai-sdk/openai-compatible',
         name: provider.label || 'app',
@@ -812,33 +829,44 @@ async function runOcChat({ apiKey, providerId, model, executor, messages, option
     const { port, password } = entry;
     const dualExecutor = executor && executor !== model ? executor : null;
 
-    // Sesi: buat baru bila belum ada / kosong.
+    // Sesi: buat baru bila belum ada / kosong. T-ML82: agent harness diset
+    // di sini (orchestrator memimpin run) — bukan lagi lewat suntikan teks.
     let sid = st.sid;
     const reused = !!sid;
     if (!sid) {
       const r = await ocRequest(port, password, 'POST', '/api/session',
-        { title: 'sachet', model: { providerID: OC_PROVIDER_ID, id: model } });
+        {
+          title: 'sachet',
+          model: { providerID: OC_PROVIDER_ID, id: model },
+          ...(dualExecutor ? { agent: OC_AGENT_ORCH } : {}),
+        });
       if (r.status !== 200 && r.status !== 201) throw new Error(`buat sesi gagal: HTTP ${r.status} ${r.body.slice(0, 160)}`);
       sid = JSON.parse(r.body).data.id;
       st.sid = sid;
-      log.inf('oc', `sesi baru ${sid} (gen=${st.gen})`);
+      log.inf('oc', `sesi baru ${sid} (gen=${st.gen})${dualExecutor ? ` agent=${OC_AGENT_ORCH}` : ''}`);
     } else if (dualExecutor) {
-      // T-ML70 fix: switch model ke executor PERSISTEN di sesi OpenCode.
-      // Sesi yang dipakai ulang masih membawa model executor dari run
-      // sebelumnya, sehingga turn berikutnya melewati orchestrator sepenuhnya
-      // (hanya executor yang jalan). Setel ulang ke orchestrator di AWAL tiap
-      // run agar orchestrator selalu memimpin putaran pertama.
+      // T-ML70/T-ML82: switch model + agent ke ORCHESTRATOR PERSISTEN di
+      // sesi OpenCode. Sesi yang dipakai ulang masih membawa model+agent
+      // executor dari run sebelumnya, sehingga turn berikutnya melewati
+      // orchestrator sepenuhnya. Setel ulang keduanya di AWAL tiap run.
       const mr = await ocRequest(port, password, 'POST', `/api/session/${sid}/model`,
         { model: { providerID: OC_PROVIDER_ID, id: model } }, 15000);
       if (mr.status !== 204 && mr.status !== 200)
         log.wrn('oc', `reset model ke orchestrator gagal: HTTP ${mr.status} ${mr.body.slice(0, 120)}`);
       else
         log.inf('oc', `model sesi direset ke orchestrator ${model} (sesi dipakai ulang)`);
+      const ar = await ocRequest(port, password, 'POST', `/api/session/${sid}/agent`,
+        { agent: OC_AGENT_ORCH }, 15000);
+      if (ar.status !== 204 && ar.status !== 200)
+        log.wrn('oc', `reset agent ke orchestrator gagal: HTTP ${ar.status} ${ar.body.slice(0, 120)}`);
+      else
+        log.inf('oc', `agent sesi direset ke ${OC_AGENT_ORCH} (sesi dipakai ulang)`);
     }
 
-    const prompt = dualExecutor
-      ? `${OC_ORCH_ROLE}\n\n${promptFor(messages, fresh ? 0 : st.seen, fresh)}`
-      : promptFor(messages, fresh ? 0 : st.seen, fresh);
+    // T-ML82: prompt per-turn MURNI — tanpa suntikan peran. Peran hidup di
+    // agent harness (system prompt), bukan di teks pesan yang menumpuk di
+    // histori (akar instruksi ganda orchestrator+executor).
+    const prompt = promptFor(messages, fresh ? 0 : st.seen, fresh);
     log.inf('oc', `prompt ${prompt.length}ch (history ${messages.length} msg, seen ${st.seen}${attempt > 1 ? `, percobaan ${attempt}` : ''})`);
     // Buka SSE SEBELUM prompt agar tidak ada event awal yang terlewat.
     // `let` + filter disimpan: pump reconnect SSE putus-awal (bukti v2.4.2).
@@ -1014,17 +1042,27 @@ async function runOcChat({ apiKey, providerId, model, executor, messages, option
 
       // Handoff pembagian kerja: run orchestrator (thinking + planning) selesai
       // NATURAL — tidak perlu interrupt. Bila fase perencanaan memakai tool
-      // (indikasi tugas eksekusi), switch model ke executor lalu re-prompt agar
-      // executor menjalankan SELURUH rencana (read/write/tool/terminal).
+      // (indikasi tugas eksekusi), switch agent + model ke executor lalu
+      // re-prompt agar executor menjalankan SELURUH rencana.
+      // T-ML82: switch AGENT (session.switchAgent — system prompt peran
+      // executor) + switch MODEL (otak eksekusi); prompt re-prompt kini
+      // MURNI (tanpa teks "kamu executor" — peran sudah di agent harness).
       if (tstate.handoffPending && dualExecutor && terminal && terminal.type !== 'error') {
-        let switchOk = false;
+        let switchOk = true;
+        const ar = await ocRequest(port, password, 'POST', `/api/session/${sid}/agent`,
+          { agent: OC_AGENT_EXEC }, 15000);
+        if (ar.status !== 204 && ar.status !== 200) {
+          switchOk = false;
+          log.wrn('oc', `switch agent executor gagal: HTTP ${ar.status} ${ar.body.slice(0, 120)}`);
+        }
         const mr = await ocRequest(port, password, 'POST', `/api/session/${sid}/model`,
           { model: { providerID: OC_PROVIDER_ID, id: dualExecutor } }, 15000);
-        if (mr.status !== 204 && mr.status !== 200)
+        if (mr.status !== 204 && mr.status !== 200) {
+          switchOk = false;
           log.wrn('oc', `switch model executor gagal: HTTP ${mr.status} ${mr.body.slice(0, 120)}`);
-        else {
-          switchOk = true;
-          log.inf('oc', `dual-model: model sesi → executor ${dualExecutor} (eksekusi rencana)`);
+        }
+        if (switchOk) {
+          log.inf('oc', `dual-model: agent+model sesi → executor ${dualExecutor} (eksekusi rencana)`);
           emit({ type: 'model', model: dualExecutor, role: 'executor' });
         }
         // Fase eksekusi: jalankan rencana sampai tuntas (riwayat tersimpan
@@ -1033,10 +1071,20 @@ async function runOcChat({ apiKey, providerId, model, executor, messages, option
         // memicu handoff ulang).
         tstate.handoffPending = false;
         terminal = null; // terminal orchestrator bukan terminal run kita
-        // (Audit rancu 2026-11-29) Switch GAGAL → yang jalan tetap orchestrator;
-        // jangan beri prompt "kamu EXECUTOR" — pakai prompt netral.
-        const execPrompt = switchOk ? OC_CONTINUE_PROMPT : OC_FALLBACK_PROMPT;
-        if (!switchOk) log.wrn('oc', 'switch executor gagal — fase eksekusi jalan di orchestrator dengan prompt netral (bukan prompt executor)');
+        // (T-ML82) Switch GAGAL → kembali ke orchestrator: yang jalan tetap
+        // perencana dengan tool penuh; ia bisa menuntaskan rencananya sendiri
+        // (prompt netral harness — tanpa klaim peran ganda).
+        if (!switchOk) {
+          log.wrn('oc', 'switch executor gagal — fase eksekusi lanjut di orchestrator (agent harness tetap kohuren)');
+          const br = await ocRequest(port, password, 'POST', `/api/session/${sid}/agent`,
+            { agent: OC_AGENT_ORCH }, 15000);
+          if (br.status !== 204 && br.status !== 200)
+            log.wrn('oc', `rollback agent ke orchestrator gagal: HTTP ${br.status} ${br.body.slice(0, 120)}`);
+        }
+        // T-ML82: re-prompt fase eksekusi wire-minimal — instruksi
+        // "[lanjutan] Lanjutkan…" (riwayat tersimpan server-side; peran
+        // executor sudah aktif via agent harness, bukan teks prompt).
+        const execPrompt = promptFor([], 0, false);
         await sendPrompt(execPrompt);
         await runPhase(execPrompt);
       }
@@ -1140,5 +1188,5 @@ module.exports = {
   ocBundleAvailable,
   parseDualConfig,
   killServe,
-  _internals: { canonicalMsg, hashPrefix, promptFor, writeOpencodeConfig, sanitizeModelSettings, isRetryableError, APPEND_SYSTEM, OC_SYSTEM_PROMPT, OC_ORCH_ROLE, OC_CONTINUE_PROMPT, OC_FALLBACK_PROMPT, translate, newAcc, isTerminalEvent, terminalError, isBusyRejection, interruptSession, SILENCE_MS, TOOL_SILENCE_MS, FIRST_EVENT_MS, silenceBudget, openEventStream },
+  _internals: { canonicalMsg, hashPrefix, promptFor, writeOpencodeConfig, sanitizeModelSettings, isRetryableError, APPEND_SYSTEM, OC_SYSTEM_PROMPT, OC_AGENTS, OC_AGENT_ORCH, OC_AGENT_EXEC, OC_ORCH_ROLE, OC_EXEC_ROLE, translate, newAcc, isTerminalEvent, terminalError, isBusyRejection, interruptSession, SILENCE_MS, TOOL_SILENCE_MS, FIRST_EVENT_MS, silenceBudget, openEventStream },
 };

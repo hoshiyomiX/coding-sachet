@@ -101,11 +101,12 @@ private fun firstJsonField(json: String, field: String): String? {
     return if (end > quote) rest.substring(quote + 1, end) else rest.take(40)
 }
 
-/** Status color for one call: running = primary, interrupted = muted
- *  (T-ML31 P2-7), done = success, failed = error. */
+/** Status color for one call (2-warna kebijakan + netral proses):
+ *  running/interrupted = muted onSurfaceVariant (bukan aksen ketiga),
+ *  done = success, failed = error. */
 @Composable
 private fun statusColor(ok: Boolean?, interrupted: Boolean): Color = when (ok) {
-    null -> if (interrupted) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary
+    null -> MaterialTheme.colorScheme.onSurfaceVariant
     true -> sachetSuccess()
     false -> MaterialTheme.colorScheme.error
 }
@@ -243,7 +244,7 @@ fun ToolCardGroup(cards: List<ToolCardUi>, title: String) {
                 val interrupted = cards.count { it.interrupted }
                 val (status, color) = when {
                     failed > 0 -> s.toolFailed to MaterialTheme.colorScheme.error
-                    running > 0 -> s.toolRunning to MaterialTheme.colorScheme.primary
+                    running > 0 -> s.toolRunning to MaterialTheme.colorScheme.onSurfaceVariant
                     interrupted > 0 -> s.toolInterrupted to MaterialTheme.colorScheme.onSurfaceVariant
                     else -> s.toolDone to sachetSuccess()
                 }

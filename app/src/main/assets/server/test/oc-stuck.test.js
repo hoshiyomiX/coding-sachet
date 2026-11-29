@@ -15,7 +15,7 @@ const { _internals } = require('../oc-bridge');
 const {
   translate, newAcc, isTerminalEvent, isRetryableError,
   isBusyRejection, SILENCE_MS, TOOL_SILENCE_MS, FIRST_EVENT_MS, silenceBudget,
-  OC_SYSTEM_PROMPT, OC_ORCH_ROLE, OC_CONTINUE_PROMPT, OC_FALLBACK_PROMPT, writeOpencodeConfig,
+  OC_SYSTEM_PROMPT, OC_AGENTS, OC_AGENT_ORCH, OC_AGENT_EXEC, OC_ORCH_ROLE, OC_EXEC_ROLE, writeOpencodeConfig,
 } = _internals;
 
 describe('T-ML71 silence budget', () => {
@@ -129,8 +129,8 @@ describe('T-ML71 fase macet tanpa terminal', () => {
   });
 });
 
-describe('T-ML78 peran orchestrator vs executor (anti-rancu)', () => {
-  test('system prompt statis TIDAK mengandung peran orchestrator (executor tak mewarisinya)', () => {
+describe('T-ML82 dual-model ke harness: agent config + switchAgent (bukan suntikan prompt)', () => {
+  test('opencode.json membawa 2 agent harness; field systemPrompt legacy dihapus', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-role-'));
     try {
       writeOpencodeConfig(dir, {
@@ -140,11 +140,32 @@ describe('T-ML78 peran orchestrator vs executor (anti-rancu)', () => {
         executor: 'ngodeai/glm-5.3-flash', // dual-model aktif
       });
       const spec = JSON.parse(fs.readFileSync(path.join(dir, 'opencode', 'opencode.json'), 'utf8'));
-      assert.strictEqual(spec.systemPrompt, OC_SYSTEM_PROMPT, 'systemPrompt = basis netral, bukan basis+peran');
-      assert.ok(!spec.systemPrompt.includes('ORCHESTRATOR'), 'peran orchestrator tidak boleh ada di system prompt');
+      assert.strictEqual(spec.systemPrompt, undefined, 'systemPrompt tidak ada di skema config v2.2.0 — jangan ditulis lagi');
+      assert.ok(spec.agent, 'kunci agent (AgentConfig resmi) harus ada');
+      assert.ok(spec.agent[OC_AGENT_ORCH], 'agent orchestrator terdaftar');
+      assert.ok(spec.agent[OC_AGENT_EXEC], 'agent executor terdaftar');
+      // Prompt agent = basis netral + peran — SATU system prompt koheren per fase.
+      assert.ok(spec.agent[OC_AGENT_ORCH].prompt.startsWith(OC_SYSTEM_PROMPT), 'prompt orchestrator dibangun dari basis netral');
+      assert.ok(spec.agent[OC_AGENT_EXEC].prompt.startsWith(OC_SYSTEM_PROMPT), 'prompt executor dibangun dari basis netral');
+      assert.ok(spec.agent[OC_AGENT_ORCH].mode === 'primary' && spec.agent[OC_AGENT_EXEC].mode === 'primary', 'kedua agent primary (bisa memimpin turn)');
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test('peran tidak pernah disuntik ke teks pesan (akar instruksi ganda dihapus)', () => {
+    // promptFor kini murni: APPEND_SYSTEM + konteks — tanpa OC_ORCH_ROLE.
+    const { promptFor, APPEND_SYSTEM } = _internals;
+    const msgs = [{ role: 'user', content: 'kerjakan tugas X' }];
+    for (const seen of [0, 1]) {
+      const p = promptFor(msgs, seen, false);
+      assert.ok(!p.includes('ORCHESTRATOR') && !p.includes('EXECUTOR'), 'prompt per-turn bebas klaim peran');
+      assert.ok(p.startsWith(APPEND_SYSTEM), 'prompt per-turn diawali pelengkap bahasa+disiplin saja');
+    }
+    // Peran hidup HANYA di agent harness.
+    assert.ok(!APPEND_SYSTEM.includes('ORCHESTRATOR') && !APPEND_SYSTEM.includes('EXECUTOR'), 'APPEND_SYSTEM netral peran');
+    assert.ok(OC_ORCH_ROLE.includes('ORCHESTRATOR'), 'peran orchestrator di system prompt agent');
+    assert.ok(OC_EXEC_ROLE.includes('EXECUTOR'), 'peran executor di system prompt agent');
   });
 
   test('peran orchestrator mewajibkan tool untuk tugas eksekusi (sinyal handoff deterministik)', () => {
@@ -154,11 +175,6 @@ describe('T-ML78 peran orchestrator vs executor (anti-rancu)', () => {
     assert.ok(!OC_ORCH_ROLE.trim().startsWith(' '), 'teks peran berdiri sendiri (tidak menyisakan spasi awalan)');
   });
 
-  test('peran executor MENGGANTIKAN peran orchestrator (menutup kontaminasi riwayat)', () => {
-    assert.ok(OC_CONTINUE_PROMPT.includes('EXECUTOR'), 'menyebut peran executor');
-    assert.ok(/no longer applies/.test(OC_CONTINUE_PROMPT), 'menegaskan peran orchestrator tidak lagi berlaku');
-  });
-
   test('T-ML80: kontrak artefak — executor menjalankan RENCANA.md buatan orchestrator', () => {
     // Orchestrator = otak: WAJIB tulis RENCANA.md, DILARANG implementasi.
     assert.ok(/WRITE a complete numbered execution plan to RENCANA\.md/.test(OC_ORCH_ROLE), 'orchestrator wajib menulis RENCANA.md');
@@ -166,23 +182,20 @@ describe('T-ML78 peran orchestrator vs executor (anti-rancu)', () => {
     assert.ok(/never implement|never edit source/.test(OC_ORCH_ROLE), 'orchestrator dilarang implementasi (akar "justru editing")');
     assert.ok(/never run bash|never commit or push/.test(OC_ORCH_ROLE), 'orchestrator dilarang bash/commit/push');
     // Executor = tangan: baca + jalankan RENCANA.md, tandai langkah.
-    assert.ok(/Read RENCANA\.md/.test(OC_CONTINUE_PROMPT), 'executor wajib membaca RENCANA.md');
-    assert.ok(/via the todowrite tool/.test(OC_CONTINUE_PROMPT), 'executor menandai langkah via tool todowrite (bukan sed/edit manual)');
-    assert.ok(/never skip or reorder/.test(OC_CONTINUE_PROMPT), 'executor tidak boleh melewat/mengubah urutan langkah');
+    assert.ok(/Read RENCANA\.md/.test(OC_EXEC_ROLE), 'executor wajib membaca RENCANA.md');
+    assert.ok(/via the todowrite tool/.test(OC_EXEC_ROLE), 'executor menandai langkah via tool todowrite (bukan sed/edit manual)');
+    assert.ok(/never skip or reorder/.test(OC_EXEC_ROLE), 'executor tidak boleh melewat/mengubah urutan langkah');
     // Anti-lonjakan commit/push pada KEDUA peran.
-    assert.ok(/Do NOT commit or push unless/.test(OC_CONTINUE_PROMPT), 'executor: commit/push hanya bila diminta');
+    assert.ok(/Do NOT commit or push unless/.test(OC_EXEC_ROLE), 'executor: commit/push hanya bila diminta');
     assert.ok(/never\s+commit or push/.test(OC_ORCH_ROLE), 'orchestrator: push dilarang total');
-    // Prompt fallback tetap netral peran + anti-push.
-    assert.ok(!OC_FALLBACK_PROMPT.includes('EXECUTOR') && !OC_FALLBACK_PROMPT.includes('ORCHESTRATOR'), 'fallback tanpa klaim peran');
-    assert.ok(/do not commit or push unless/.test(OC_FALLBACK_PROMPT), 'fallback anti-push');
     // Premise rencana tidak lagi palsu: file bisa tidak ada → derive + tulis dulu.
-    assert.ok(/if the file is missing/.test(OC_CONTINUE_PROMPT), 'rencana kondisional (bukan diklaim pasti ada)');
+    assert.ok(/if it is missing/.test(OC_EXEC_ROLE), 'rencana kondisional (bukan diklaim pasti ada)');
   });
 
   test('T-ML81: prompt hanya menyebut tool yang benar-benar ada di engine oc (anti artefak legacy)', () => {
     // Bukti probe biner v2.2.0: tool `todo` (custom) tidak ada; `todoread`
     // tidak ada; `todowrite` ada tapi experimental (default OFF).
-    for (const p of [OC_SYSTEM_PROMPT, OC_ORCH_ROLE, OC_CONTINUE_PROMPT, OC_FALLBACK_PROMPT]) {
+    for (const p of [OC_SYSTEM_PROMPT, OC_ORCH_ROLE, OC_EXEC_ROLE]) {
       assert.ok(!/\btodo\b(?!write)/.test(p), 'nama tool legacy "todo" (tanpa write) tidak boleh ada di prompt');
       assert.ok(!/todoread/.test(p), 'todoread tidak ada di engine v2.2.0');
       assert.ok(!/read_file|read_lines|write_file|list_dir/.test(p), 'nama tool engine legacy tidak boleh ada');
@@ -191,13 +204,10 @@ describe('T-ML78 peran orchestrator vs executor (anti-rancu)', () => {
     assert.ok(/node --check \/ bash -n/.test(OC_SYSTEM_PROMPT), 'verifikasi manual menggantikan klaim gerbang sintaks otomatis (tidak ada di engine oc)');
   });
 
-  test('prompt executor tidak ber premise palsu "rencana pasti ada" (tool call ≠ rencana bernomor)', () => {
-    assert.ok(/follow it if present|otherwise|if the file is missing/.test(OC_CONTINUE_PROMPT), 'rencana bersifat kondisional, tidak diklaim pasti ada');
-  });
-
-  test('prompt fallback netral — tanpa klaim peran executor (switch gagal ≠ orchestrator jadi executor)', () => {
-    assert.ok(!OC_FALLBACK_PROMPT.includes('EXECUTOR'), 'tidak menyebut peran executor');
-    assert.ok(!OC_FALLBACK_PROMPT.includes('ORCHESTRATOR'), 'tidak menyebut peran orchestrator');
-    assert.ok(/Continue the current task/.test(OC_FALLBACK_PROMPT), 'instruksi lanjut kerja yang netral');
+  test('nama agent harness konsisten dan tidak menabrak agent bawaan (build/plan/general)', () => {
+    for (const a of [OC_AGENT_ORCH, OC_AGENT_EXEC]) {
+      assert.ok(/^sachet-/.test(a), `agent ${a} ber-namespace sachet- (tidak menimpa bawaan)`);
+    }
+    assert.notStrictEqual(OC_AGENT_ORCH, OC_AGENT_EXEC, 'dua agent berbeda id');
   });
 });

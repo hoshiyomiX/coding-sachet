@@ -155,7 +155,40 @@ Artefak: `app/src/main/assets/opencode/opencode-config.json` (di-emit `scripts/v
 |---|---|---|---|
 | legacy (`agent.js`) | Aktif | Fallback | Paling hemat baseline, no dual-model |
 | pi (`pi-bridge.js`) | Aktif | Opsional | Dual-model via RPC `set_model` |
-| oc (`oc-bridge.js`) | Aktif | **Utama** | Dual-model via POST `/api/session/{id}/model`, `systemPrompt` trim |
+| oc (`oc-bridge.js`) | Aktif | **Utama** | Dual-model via switchAgent `/api/session/{id}/agent` + switchModel, peran di agent harness (T-ML82) |
+
+## 12b. T-ML82 — dual-model PINDAH KE HARNESS (2026-11-29, fix sesi terhenti)
+
+**Bug lapangan:** sesi dual-model terhenti menunggu instruksi eksekusi
+RENCANA.md. Peran orchestrator disuntik ke depan prompt user (OC_ORCH_ROLE)
+dan peran executor dikirim sebagai prompt baru setelah handoff
+(OC_CONTINUE_PROMPT) — dua instruksi bertolak belakang menumpuk DALAM SATU
+histori pesan → executor menolak bergerak tanpa perintah eksplisit.
+
+**Akar tambahan (probe biner v2.2.0):** field `systemPrompt` TIDAK ADA di
+skema Config.Info opencode.json — dulu ditulis bridge tapi diabaikan engine.
+Satu-satunya jalur peran yang aktif memang suntikan teks pesan = jalur yang
+salah itu.
+
+**Fix (diverifikasi live terhadap biner v2.2.0):**
+- Config kunci `agent` (AgentConfig resmi): `prompt` agent menjadi system
+  prompt turn via `agent.system` (`system:[agent.system ?? buildPrompt(tools)]`).
+- `OC_AGENTS` = 2 agent harness: `sachet-orchestrator` (basis netral
+  OC_SYSTEM_PROMPT + OC_ORCH_ROLE planning-only) dan `sachet-executor`
+  (basis + OC_EXEC_ROLE eksekusi RENCANA.md). `writeOpencodeConfig` kini
+  menulis `agent:` dan MENGHAPUS `systemPrompt`.
+- `POST /api/session` menerima `agent` (create → orchestrator memimpin);
+  sesi dipakai ulang direset agent+model ke orchestrator di awal run.
+- Handoff: `POST /api/session/{id}/agent` (switchAgent, 204) + switchModel
+  → executor; re-prompt wire-minimal "[lanjutan] Lanjutkan…"; switch gagal →
+  rollback agent ke orchestrator (bukan prompt "kamu executor" palsu).
+- Prompt per-turn MURNI (APPEND_SYSTEM + konteks, tanpa klaim peran).
+
+**Verifikasi live:** `/api/agent` memuat kedua agent (setelah plugin siap —
+503 "Location plugins did not finish activating" saat boot adalah NORMAL,
+retry ~15 dtk); session.create dengan `agent` OK; switchAgent 204; request
+LLM tertangkap menunjukkan system prompt turn = basis + peran executor,
+tanpa DUAL-MODEL ROLE terkontaminasi. Test suite 86/86 hijau.
 
 ## 12. AUDIT KONFIG + PEMBERSIHAN ENGINE (owner order 2026-11-27)
 
