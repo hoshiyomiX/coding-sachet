@@ -882,7 +882,7 @@ class CodingSachetUnitTest {
         // memory the server injects.
         val p = ChatEngine.SYSTEM_PROMPT
         assertTrue("read harus disebut (audit R2a)", p.contains("read"))
-        listOf("bash", "write", "edit", "glob", "grep", "list", "webfetch", "todo").forEach {
+        listOf("bash", "write", "edit", "glob", "grep", "list", "webfetch", "todowrite").forEach {
             assertTrue("tool $it harus disebut di prompt default", p.contains(it))
         }
         assertTrue("protokol RENCANA.md harus ada", p.contains("RENCANA.md"))
@@ -903,8 +903,8 @@ class CodingSachetUnitTest {
                 it.systemPrompt!!.contains("read")
             )
             assertTrue(
-                "skema ${it.id} tak menyebut todo",
-                it.systemPrompt!!.contains("todo")
+                "skema ${it.id} tak menyebut todowrite",
+                it.systemPrompt!!.contains("todowrite")
             )
         }
     }

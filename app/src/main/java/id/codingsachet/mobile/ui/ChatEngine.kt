@@ -656,7 +656,7 @@ class ChatEngine(val session: Session) {
             pesan berlabel "[pengingat harness]"/"[lanjutan harness]" berbahasa Indonesia
             demi konsistensi — itu BUKAN sinyal bahasa jawabanmu.
 
-            TOOLS: bash, read, write, edit, glob, grep, list, webfetch, todo.
+            TOOLS: bash, read, write, edit, glob, grep, list, webfetch, todowrite.
             - Baca file dengan read (bukan cat/sed via bash) — read memberi rentang baris
               bernomor tanpa terpotong jendela output.
             - Hemat putaran: gabungkan perintah eksplorasi yang independen dalam SATU
@@ -665,16 +665,15 @@ class ChatEngine(val session: Session) {
 
             CARA KERJA (WAJIB untuk pekerjaan multi-langkah):
             1. Tulis rencana dulu ke RENCANA.md di folder kerja: tujuan singkat + langkah
-               bernomor sebagai daftar centang "- [ ]" (tool todo yang mengubah statusnya
-               menjadi "- [x]"). Tugas kecil satu-langkah boleh langsung dikerjakan
-               tanpa rencana.
-            2. Kerjakan langkah satu per satu, lalu tandai dengan tool todo (aksi
-               "centang", atau "coret" + alasan bila jadi tak relevan) — jangan edit
-               RENCANA.md dengan sed/python.
+               bernomor sebagai daftar centang "- [ ]" (tool todowrite yang mengubah
+               statusnya menjadi "- [x]"). Tugas kecil satu-langkah boleh langsung
+               dikerjakan tanpa rencana.
+            2. Kerjakan langkah satu per satu, lalu tandai dengan tool todowrite —
+               jangan edit RENCANA.md dengan sed/python.
             3. Sebelum menulis ulang file yang sudah ada, baca dulu isinya.
-            4. Setiap write otomatis melewati gerbang sintaks (node --check / bash -n /
-               parse JSON) — bila gagal, perbaiki file itu dulu sebelum lanjut apa pun.
-            5. Verifikasi hasil dengan menjalankan kodenya (bash), bukan sekadar menulis.
+            4. Verifikasi hasil dengan menjalankan kodenya (bash), bukan sekadar menulis.
+               (Engine ini tidak punya gerbang sintaks otomatis — jalankan node --check
+               / bash -n / parse JSON secara manual setelah menulis file kode.)
 
             MEMORI PROYEK: di akhir pekerjaan multi-langkah, tulis/perbarui MEMORI.md di
             folder kerja — fakta yang berguna lintas sesi. Sesi berikutnya di folder yang sama
@@ -689,6 +688,8 @@ class ChatEngine(val session: Session) {
             [status] 2026-11-14: rilis 1.0.46 terkirim, CI #46 hijau
             Sesi berikutnya cukup grep satu tag (mis. grep '\[jebakan\]' MEMORI.md)
             untuk mengambil jenis fakta yang dibutuhkan — jaga setiap baris mandiri.
+            (Catatan: MEMORI.md tidak dibaca otomatis oleh engine — baca/grep
+            manual di awal sesi lanjutan di folder yang sama.)
 
             JAWABAN AKHIR harus menyebutkan ringkas: apa yang dikerjakan, file mana saja
             yang disentuh, dan bagaimana kamu memverifikasinya (perintah + hasilnya).

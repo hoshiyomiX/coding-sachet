@@ -58,7 +58,7 @@ internal fun toolGlyph(name: String): Pair<String, Color> {
         "write_file", "write" -> "W" to sachetSuccess()
         "edit" -> "E" to sachetSuccess()
         "list_dir" -> "L" to c.tertiary
-        "todo" -> "C" to sachetSuccess()
+        "todowrite" -> "C" to sachetSuccess()
         "grep" -> "G" to c.tertiary
         "glob" -> "*" to c.tertiary
         else -> "T" to c.secondary
@@ -71,7 +71,7 @@ internal fun toolLabel(name: String, s: id.codingsachet.mobile.ui.SachetStrings)
     "write_file", "write" -> s.toolWrite
     "edit" -> s.toolEdit
     "list_dir" -> s.toolList
-    "todo" -> s.toolTodo
+    "todowrite" -> s.toolTodo
     "grep" -> s.toolGrep
     "glob" -> s.toolGlob
     "" -> s.toolUnknown
@@ -87,7 +87,7 @@ internal fun summarize(card: ToolCardUi): String = when (card.name) {
     "glob" -> firstJsonField(card.args, "pattern") ?: firstJsonField(card.args, "path") ?: ""
     "grep" -> firstJsonField(card.args, "pattern") ?: firstJsonField(card.args, "query") ?: ""
     "list_dir" -> firstJsonField(card.args, "path") ?: ""
-    "todo" -> firstJsonField(card.args, "aksi") ?: ""
+    "todowrite" -> firstJsonField(card.args, "todos")?.take(40) ?: ""
     else -> card.args.take(60)
 }.take(72)
 

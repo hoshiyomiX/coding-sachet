@@ -167,7 +167,7 @@ describe('T-ML78 peran orchestrator vs executor (anti-rancu)', () => {
     assert.ok(/never run bash|never commit or push/.test(OC_ORCH_ROLE), 'orchestrator dilarang bash/commit/push');
     // Executor = tangan: baca + jalankan RENCANA.md, tandai langkah.
     assert.ok(/Read RENCANA\.md/.test(OC_CONTINUE_PROMPT), 'executor wajib membaca RENCANA.md');
-    assert.ok(/Mark each step done in RENCANA\.md/.test(OC_CONTINUE_PROMPT), 'executor menandai langkah selesai di RENCANA.md');
+    assert.ok(/via the todowrite tool/.test(OC_CONTINUE_PROMPT), 'executor menandai langkah via tool todowrite (bukan sed/edit manual)');
     assert.ok(/never skip or reorder/.test(OC_CONTINUE_PROMPT), 'executor tidak boleh melewat/mengubah urutan langkah');
     // Anti-lonjakan commit/push pada KEDUA peran.
     assert.ok(/Do NOT commit or push unless/.test(OC_CONTINUE_PROMPT), 'executor: commit/push hanya bila diminta');
@@ -177,6 +177,18 @@ describe('T-ML78 peran orchestrator vs executor (anti-rancu)', () => {
     assert.ok(/do not commit or push unless/.test(OC_FALLBACK_PROMPT), 'fallback anti-push');
     // Premise rencana tidak lagi palsu: file bisa tidak ada → derive + tulis dulu.
     assert.ok(/if the file is missing/.test(OC_CONTINUE_PROMPT), 'rencana kondisional (bukan diklaim pasti ada)');
+  });
+
+  test('T-ML81: prompt hanya menyebut tool yang benar-benar ada di engine oc (anti artefak legacy)', () => {
+    // Bukti probe biner v2.2.0: tool `todo` (custom) tidak ada; `todoread`
+    // tidak ada; `todowrite` ada tapi experimental (default OFF).
+    for (const p of [OC_SYSTEM_PROMPT, OC_ORCH_ROLE, OC_CONTINUE_PROMPT, OC_FALLBACK_PROMPT]) {
+      assert.ok(!/\btodo\b(?!write)/.test(p), 'nama tool legacy "todo" (tanpa write) tidak boleh ada di prompt');
+      assert.ok(!/todoread/.test(p), 'todoread tidak ada di engine v2.2.0');
+      assert.ok(!/read_file|read_lines|write_file|list_dir/.test(p), 'nama tool engine legacy tidak boleh ada');
+    }
+    assert.ok(OC_SYSTEM_PROMPT.includes('todowrite'), 'system prompt menyebut todowrite (tool asli engine)');
+    assert.ok(/node --check \/ bash -n/.test(OC_SYSTEM_PROMPT), 'verifikasi manual menggantikan klaim gerbang sintaks otomatis (tidak ada di engine oc)');
   });
 
   test('prompt executor tidak ber premise palsu "rencana pasti ada" (tool call ≠ rencana bernomor)', () => {
