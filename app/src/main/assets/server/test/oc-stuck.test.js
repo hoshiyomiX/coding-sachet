@@ -159,8 +159,28 @@ describe('T-ML78 peran orchestrator vs executor (anti-rancu)', () => {
     assert.ok(/no longer applies/.test(OC_CONTINUE_PROMPT), 'menegaskan peran orchestrator tidak lagi berlaku');
   });
 
+  test('T-ML80: kontrak artefak — executor menjalankan RENCANA.md buatan orchestrator', () => {
+    // Orchestrator = otak: WAJIB tulis RENCANA.md, DILARANG implementasi.
+    assert.ok(/WRITE a complete numbered execution plan to RENCANA\.md/.test(OC_ORCH_ROLE), 'orchestrator wajib menulis RENCANA.md');
+    assert.ok(/ONLY allowed write/.test(OC_ORCH_ROLE), 'RENCANA.md satu-satunya write orchestrator');
+    assert.ok(/never implement|never edit source/.test(OC_ORCH_ROLE), 'orchestrator dilarang implementasi (akar "justru editing")');
+    assert.ok(/never run bash|never commit or push/.test(OC_ORCH_ROLE), 'orchestrator dilarang bash/commit/push');
+    // Executor = tangan: baca + jalankan RENCANA.md, tandai langkah.
+    assert.ok(/Read RENCANA\.md/.test(OC_CONTINUE_PROMPT), 'executor wajib membaca RENCANA.md');
+    assert.ok(/Mark each step done in RENCANA\.md/.test(OC_CONTINUE_PROMPT), 'executor menandai langkah selesai di RENCANA.md');
+    assert.ok(/never skip or reorder/.test(OC_CONTINUE_PROMPT), 'executor tidak boleh melewat/mengubah urutan langkah');
+    // Anti-lonjakan commit/push pada KEDUA peran.
+    assert.ok(/Do NOT commit or push unless/.test(OC_CONTINUE_PROMPT), 'executor: commit/push hanya bila diminta');
+    assert.ok(/never\s+commit or push/.test(OC_ORCH_ROLE), 'orchestrator: push dilarang total');
+    // Prompt fallback tetap netral peran + anti-push.
+    assert.ok(!OC_FALLBACK_PROMPT.includes('EXECUTOR') && !OC_FALLBACK_PROMPT.includes('ORCHESTRATOR'), 'fallback tanpa klaim peran');
+    assert.ok(/do not commit or push unless/.test(OC_FALLBACK_PROMPT), 'fallback anti-push');
+    // Premise rencana tidak lagi palsu: file bisa tidak ada → derive + tulis dulu.
+    assert.ok(/if the file is missing/.test(OC_CONTINUE_PROMPT), 'rencana kondisional (bukan diklaim pasti ada)');
+  });
+
   test('prompt executor tidak ber premise palsu "rencana pasti ada" (tool call ≠ rencana bernomor)', () => {
-    assert.ok(/follow it if present|otherwise/.test(OC_CONTINUE_PROMPT), 'rencana bersifat kondisional, tidak diklaim pasti ada');
+    assert.ok(/follow it if present|otherwise|if the file is missing/.test(OC_CONTINUE_PROMPT), 'rencana bersifat kondisional, tidak diklaim pasti ada');
   });
 
   test('prompt fallback netral — tanpa klaim peran executor (switch gagal ≠ orchestrator jadi executor)', () => {

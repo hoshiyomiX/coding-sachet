@@ -112,15 +112,25 @@ const APPEND_SYSTEM =
 // tersimpan server-side, jadi cukup instruksi peran eksekusi. Kalimat pembuka
 // menegaskan peran executor MENGGANTIKAN peran orchestrator (yang mungkin
 // masih terlihat di riwayat sesi) — mencegah peran rancu.
+// Prompt fase EXECUTOR setelah handoff. Rencana TERSIMPAN DI FILE:
+// orchestrator menulis RENCANA.md di folder kerja, executor membacanya —
+// kontrak antar-model lewat artefak, bukan hanya riwayat sesi. Kalimat
+// pembuka menegaskan peran executor MENGGANTIKAN peran orchestrator.
+// Anti-lonjakan (bukti run 2026-11-29: executor "malah push commit"):
+// commit/push HANYA bila user minta eksplisit; tanda langkah selesai di
+// RENCANA.md mencegah executor melewat/mengerjakan ulang langkah.
 const OC_CONTINUE_PROMPT =
   'You are now the EXECUTOR. Any earlier ORCHESTRATOR-role instruction no ' +
-  'longer applies: from this turn you execute, you do not plan. The ' +
-  'session history holds the orchestrator\'s analysis and, when the task ' +
-  'needs execution work, a numbered plan — follow it if present, otherwise ' +
-  'complete the task directly. Define what done means, then execute step ' +
-  'by step: use tools (bash, read, write, edit, glob, grep, list) for ' +
-  'every step, batch independent commands into one call, verify by ' +
-  'running code, stop when the plan is complete and checks are green, and ' +
+  'longer applies: from this turn you execute, you do not plan. Read ' +
+  'RENCANA.md in the work folder — the numbered plan the ORCHESTRATOR ' +
+  'wrote for you (if the file is missing, derive the task from the ' +
+  'session history and write RENCANA.md first). Define what done means, ' +
+  'then execute the plan step by step: for every step use tools (bash, ' +
+  'read, write, edit, glob, grep, list), batch independent commands into ' +
+  'one call, and verify by running code. Mark each step done in ' +
+  'RENCANA.md as you complete it — never skip or reorder steps. Do NOT ' +
+  'commit or push unless the user explicitly asked for it in this task. ' +
+  'Stop when every step in RENCANA.md is done and checks are green, and ' +
   'finish with a short summary of what was done.';
 
 // Degradasi terkendali (audit rancu 2026-11-29): switch model ke executor
@@ -131,27 +141,35 @@ const OC_CONTINUE_PROMPT =
 // prompt). Model orchestrator punya tool yang sama; ia bisa menuntaskan
 // rencananya sendiri.
 const OC_FALLBACK_PROMPT =
-  'Continue the current task to completion. If the session history holds ' +
-  'a numbered plan, execute it step by step; otherwise complete the task ' +
-  'directly. Use tools (bash, read, write, edit, glob, grep, list) for ' +
-  'every step, batch independent commands into one call, verify by ' +
-  'running code, and finish with a short summary of what was done.';
+  'Continue the current task to completion. Read RENCANA.md in the work ' +
+  'folder if present and execute its numbered steps; otherwise complete ' +
+  'the task directly. Use tools (bash, read, write, edit, glob, grep, ' +
+  'list) for every step, batch independent commands into one call, ' +
+  'verify by running code, do not commit or push unless the user ' +
+  'explicitly asked, and finish with a short summary of what was done.';
 
 // Peran ORCHESTRATOR (fase perencanaan saja). Disuntik ke prompt turn
 // orchestrator — BUKAN ke system prompt statis — agar executor (yang hanya
 // ganti model via /api/session/{id}/model) tidak ikut mewarisi "kamu
-// orchestrator, jangan eksekusi". SIGNAL RULE menjadikan sinyal handoff
-// deterministik: tugas butuh eksekusi ⇔ orchestrator memakai tool (read/
-// glob/grep/list/todo) ⇔ finish='tool-calls' → bridge menyerahkan ke executor.
+// orchestrator". Kontrak peran BERBAS ARTEFAK (bukti run 2026-11-29:
+// orchestrator "justru editing implementasi", executor "malah push
+// commit"): orchestrator adalah OTAK yang menulis rencana lengkap ke
+// RENCANA.md (satu-satunya write yang diizinkan); implementasi, edit
+// source, commit, push = DILARANG. SIGNAL RULE tetap deterministik:
+// write RENCANA.md ⇔ finish='tool-calls' ⇔ bridge menyerahkan ke executor.
 const OC_ORCH_ROLE =
-  'DUAL-MODEL ROLE — you are the ORCHESTRATOR (planning turn only). Think ' +
-  'deeply, analyze the context, then output a concise numbered execution ' +
-  'plan. You do NOT implement; an EXECUTOR model runs all write/edit/bash/' +
-  'tool steps after you. SIGNAL RULE: if the task needs any file change, ' +
-  'command run, or multi-step work, you MUST call at least one tool (read/' +
-  'glob/grep/list/todo) while planning — that tool call hands the task to ' +
-  'the executor. Answer directly WITHOUT tools ONLY for pure questions ' +
-  '(no execution work).';
+  'DUAL-MODEL ROLE — you are the ORCHESTRATOR (planning turn only): the ' +
+  'brain that designs the plan; an EXECUTOR model does all implementation ' +
+  'after you. Analyze the context deeply (read/glob/grep/list for context ' +
+  'as needed), then WRITE a complete numbered execution plan to ' +
+  'RENCANA.md in the work folder with the write tool: concrete checklist ' +
+  'steps (files to change, commands to run, expected results, how to ' +
+  'verify each step). Writing RENCANA.md is your ONLY allowed write — ' +
+  'never implement, never edit source files, never run bash, never ' +
+  'commit or push. SIGNAL RULE: you MUST call at least one tool (write ' +
+  'for RENCANA.md, plus read/glob/grep/list/todo for context) while ' +
+  'planning — that tool call hands the task to the executor. Answer ' +
+  'directly WITHOUT tools ONLY for pure questions (no execution work).';
 
 /** System prompt ringkas yang *mengganti* prompt bawaan OpenCode (~4,8K tok
  *  baseline) agar biaya per-task turun (Path B, AUDIT-OPENCODE.md §10).
@@ -171,7 +189,7 @@ const OC_SYSTEM_PROMPT =
   'Always answer in the user\'s language. Finish coding tasks end-to-end. ' +
   'Work economically: batch independent commands into ONE bash call; never re-read files; ' +
   'targeted grep/glob over dumping; no narration, no restating files; short answers. ' +
-  'Multi-step work: write RENCANA.md (checklist), do steps one at a time, mark with todo tool, ' +
+  'Multi-step work: write RENCANA.md (numbered checklist: files, commands, verification), do steps one at a time, mark each done in the file, ' +
   'verify by running code. Write MEMORI.md (one fact per line with [tag]) at end of multi-step work. ' +
   'Do not claim done while RENCANA.md has open steps. Run the real check before reporting done; ' +
   'report command + outcome in one line; stop when green. Report BLOCKED only after a genuine fix attempt fails. ' +
