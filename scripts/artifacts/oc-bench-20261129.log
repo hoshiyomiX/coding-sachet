@@ -1,0 +1,10 @@
+Gateway: provider=ngodeai model=ngodeai/glm-5.3-flash baseUrl=https://llm.ngodeai.net/v1
+Engine: oc  repeat=2  tasks=2
+
+[bench] oc… ok
+
+=== HASIL BENCHMARK ===
+  engine      success avgLatencyMsavgFirstTokenMs    avgRounds      avgPtok      avgCtok     avgTotal     avgTools
+      oc          4/4        23806        14895            2         5480           95         5575            1
+
+(oc saja — baseline tercatat; gate butuh engine pembanding)

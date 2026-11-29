@@ -13,3 +13,4 @@ keystore/*.keystore
 # The one stable release key is committed on purpose (private repo): CI runners
 # generate a random debug key per run, which would break in-place app updates.
 !keystore/release.jks
+log*.txt
