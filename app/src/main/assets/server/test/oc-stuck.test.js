@@ -11,13 +11,25 @@ const assert = require('node:assert');
 const { _internals } = require('../oc-bridge');
 const {
   translate, newAcc, isTerminalEvent, isRetryableError,
-  isBusyRejection, SILENCE_MS, TOOL_SILENCE_MS,
+  isBusyRejection, SILENCE_MS, TOOL_SILENCE_MS, FIRST_EVENT_MS, silenceBudget,
 } = _internals;
 
 describe('T-ML71 silence budget', () => {
   test('anggaran diam tool lebih longgar daripada diam generasi', () => {
     assert.ok(TOOL_SILENCE_MS > SILENCE_MS, `${TOOL_SILENCE_MS} harus > ${SILENCE_MS}`);
     assert.ok(TOOL_SILENCE_MS >= 300_000, 'harus menutup bash/apt panjang di proot');
+  });
+
+  test('budget first-event = FIRST_EVENT_MS (cold start + sesi raksasa, bukan 60s)', () => {
+    assert.strictEqual(silenceBudget(true, false, false), FIRST_EVENT_MS);
+    assert.ok(FIRST_EVENT_MS > SILENCE_MS, 'first-token boleh lebih lama dari diam generasi');
+  });
+
+  test('prioritas budget: firstEvent > openTools > pasca-compaction > default', () => {
+    assert.strictEqual(silenceBudget(true, true, true), FIRST_EVENT_MS, 'firstEvent menang atas semua');
+    assert.strictEqual(silenceBudget(false, true, true), TOOL_SILENCE_MS, 'openTools menang atas compaction');
+    assert.strictEqual(silenceBudget(false, false, true), FIRST_EVENT_MS, 'pasca-compaction = FIRST_EVENT_MS');
+    assert.strictEqual(silenceBudget(false, false, false), SILENCE_MS, 'default = SILENCE_MS');
   });
 });
 

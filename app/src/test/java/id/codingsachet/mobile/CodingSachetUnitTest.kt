@@ -881,8 +881,8 @@ class CodingSachetUnitTest {
         // one-by-one = spam), and MEMORI.md carries the cross-session
         // memory the server injects.
         val p = ChatEngine.SYSTEM_PROMPT
-        assertTrue("read_lines harus disebut (audit R2a)", p.contains("read_lines"))
-        listOf("bash", "read_file", "write_file", "list_dir", "todo").forEach {
+        assertTrue("read harus disebut (audit R2a)", p.contains("read"))
+        listOf("bash", "write", "edit", "glob", "grep", "list", "webfetch", "todo").forEach {
             assertTrue("tool $it harus disebut di prompt default", p.contains(it))
         }
         assertTrue("protokol RENCANA.md harus ada", p.contains("RENCANA.md"))
@@ -899,8 +899,8 @@ class CodingSachetUnitTest {
         // T-ML40: roster 6 tool).
         Schemes.ALL.filter { it.systemPrompt != null }.forEach {
             assertTrue(
-                "skema ${it.id} tak menyebut read_lines",
-                it.systemPrompt!!.contains("read_lines")
+                "skema ${it.id} tak menyebut read",
+                it.systemPrompt!!.contains("read")
             )
             assertTrue(
                 "skema ${it.id} tak menyebut todo",

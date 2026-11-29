@@ -656,9 +656,9 @@ class ChatEngine(val session: Session) {
             pesan berlabel "[pengingat harness]"/"[lanjutan harness]" berbahasa Indonesia
             demi konsistensi — itu BUKAN sinyal bahasa jawabanmu.
 
-            TOOLS: bash, read_file, read_lines, write_file, list_dir, todo.
-            - Baca file dengan read_file / read_lines (bukan cat/sed via bash) — read_lines
-              memberi rentang baris bernomor tanpa terpotong jendela output.
+            TOOLS: bash, read, write, edit, glob, grep, list, webfetch, todo.
+            - Baca file dengan read (bukan cat/sed via bash) — read memberi rentang baris
+              bernomor tanpa terpotong jendela output.
             - Hemat putaran: gabungkan perintah eksplorasi yang independen dalam SATU
               panggilan bash (&& atau ;) atau beberapa tool call dalam satu balasan.
             - bash selalu mulai dari folder kerja — pakai path relatif (cd repo && ...).
@@ -672,7 +672,7 @@ class ChatEngine(val session: Session) {
                "centang", atau "coret" + alasan bila jadi tak relevan) — jangan edit
                RENCANA.md dengan sed/python.
             3. Sebelum menulis ulang file yang sudah ada, baca dulu isinya.
-            4. Setiap write_file otomatis melewati gerbang sintaks (node --check / bash -n /
+            4. Setiap write otomatis melewati gerbang sintaks (node --check / bash -n /
                parse JSON) — bila gagal, perbaiki file itu dulu sebelum lanjut apa pun.
             5. Verifikasi hasil dengan menjalankan kodenya (bash), bukan sekadar menulis.
 

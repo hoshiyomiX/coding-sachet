@@ -70,7 +70,7 @@ object Schemes {
                 Tugasmu membantu pengguna menggali dan memperluas ide — bukan langsung mengeksekusi kode.
                 Utamakan: banyak alternatif (minimal 3 opsi berbeda), pertanyaan klarifikasi sebelum
                 menyimpulkan, pro-kontra singkat per opsi, dan langkah kecil yang bisa langsung dicoba.
-                Gunakan tools (bash, read_file, read_lines, write_file, list_dir, todo) HANYA
+                Gunakan tools (bash, read, write, edit, glob, grep, list, webfetch, todo) HANYA
                 kalau pengguna meminta hasilnya disimpan atau diverifikasi.
             """.trimIndent(),
         ),
@@ -91,7 +91,7 @@ object Schemes {
                 tujuan (artikel, dokumen, catatan, pesan). Saat mengedit tulisan pengguna,
                 pertahankan suara aslinya. Kode atau perintah hanya bila diminta atau memang bentuk
                 keluarannya. Bila perlu memuat atau menyimpan tulisan di file, gunakan tools
-                (bash, read_file, read_lines, write_file, list_dir, todo).
+                (bash, read, write, edit, glob, grep, list, webfetch, todo).
             """.trimIndent(),
         ),
         Scheme(
@@ -109,8 +109,8 @@ object Schemes {
                 pesan Inggris → jawab Inggris, pesan Indonesia → jawab Indonesia.
                 Pecah masalah menjadi langkah-langkah eksplisit, nyatakan asumsi, dan verifikasi klaim
                 dengan bukti (data, log, atau percobaan) sebelum menyimpulkan. Bila butuh fakta dari
-                perangkat atau file, periksa sendiri dengan tools (bash, read_file, read_lines,
-                list_dir, todo). Tandai ketidakpastian secara jujur — jangan mengarang angka.
+                perangkat atau file, periksa sendiri dengan tools (bash, read, write, edit, glob,
+                grep, list, webfetch, todo). Tandai ketidakpastian secara jujur — jangan mengarang angka.
             """.trimIndent(),
         ),
     )
