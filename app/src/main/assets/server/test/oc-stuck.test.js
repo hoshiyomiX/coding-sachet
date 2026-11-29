@@ -115,6 +115,18 @@ describe('T-ML71 fase macet tanpa terminal', () => {
       translate({ type: 'session.execution.succeeded' }, st);
     });
   });
+
+  test('T-ML79: event run-aktivitas sesi milik run menyetel activityAt (watchdog hidup)', () => {
+    const st = { msgs: new Map(), added: [], emit: () => {}, sid: 'ses_x', activityAt: 0 };
+    const t0 = Date.now();
+    translate({ type: 'session.inbox.enqueued', data: { sessionID: 'ses_x' } }, st);
+    translate({ type: 'session.form.created', data: { sessionID: 'ses_x' } }, st);
+    translate({ type: 'session.usage.updated', data: { sessionID: 'ses_x', tokens: { input: 1 } } }, st);
+    assert.ok(st.activityAt >= t0, 'activityAt terisi oleh event non-akumulator milik sesi run');
+    const st2 = { msgs: new Map(), added: [], emit: () => {}, sid: 'ses_x', activityAt: 0 };
+    translate({ type: 'session.usage.updated', data: { sessionID: 'ses_lain', tokens: { input: 1 } } }, st2);
+    assert.strictEqual(st2.activityAt, 0, 'event sesi LAIN tidak menggeser watchdog run ini');
+  });
 });
 
 describe('T-ML78 peran orchestrator vs executor (anti-rancu)', () => {

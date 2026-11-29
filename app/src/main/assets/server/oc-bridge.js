@@ -507,6 +507,12 @@ async function ensureServe({ apiKey, providerId, model, executor, workdir, optio
  *  diangani sebagai fallback. */
 function translate(rec, st) {
   const d = rec.data || {};
+  // T-ML79: bukti hidup untuk watchdog runPhase — event run-aktivitas
+  // (compaction, form/permission, inbox) tidak lolos `translate` (tidak
+  // mengubah akumulator pesan) sehingga `lastEventTime` tidak ikut maju;
+  // run bisa salah dinyatakan macet padahal server jalan. Setel
+  // `st.activityAt` di sini untuk SEMUA event sesi milik run ini.
+  if (st && d.sessionID === st.sid) st.activityAt = Date.now();
   // Akumulator pesan aktif — dipakai pompa fase utk mengenali "tool masih
   // berjalan" (diam panjang saat eksekusi tool adalah normal, bukan macet).
   const accOf = (msgId) => {
@@ -829,6 +835,7 @@ async function runOcChat({ apiKey, providerId, model, executor, messages, option
       msgs: new Map(),
       dualExecutor, executorHanded: false, handoffPending: false, added,
       emit, port, password, sid,
+      activityAt: 0, // T-ML79: timestamp event run-aktivitas terakhir (translate)
     };
 
     const onAbort = () => { ocRequest(port, password, 'POST', `/api/session/${sid}/interrupt`, null, 8000).catch(() => {}); };
@@ -858,6 +865,19 @@ async function runOcChat({ apiKey, providerId, model, executor, messages, option
         const budget = silenceBudget(firstEvent, openTools, postCompaction);
         silenceTimer = setTimeout(() => {
           if (!terminal) {
+            // T-ML79 (bukti logcat-083629): event run-aktivitas
+            // (inbox/form/project/usage/compaction) tidak mengubah
+            // akumulator translate → dulu tidak menggeser lastEventTime;
+            // form permission menunggu jawaban user + heartbeat event
+            // sesi membuat diam TIMER-DEAD dianggap macet → interrupt
+            // zombie salah mengirim + run "macet tanpa keluaran".
+            // Aktivitas APAPUN milik run ini (st.activityAt, disetel
+            // translate untuk semua event sesi) menggeser lastEventTime.
+            if (tstate.activityAt && tstate.activityAt > lastEventTime) {
+              lastEventTime = tstate.activityAt;
+              armSilence(openTools);
+              return;
+            }
             // Putus-awal SSE (idle close v2.4.2) sering terjadi TANPA event
             // apa pun → silence menyala dulu. Cek reconnect SEBELUM
             // menyatakan macet: koneksi mati tanpa data + run menggantung =
