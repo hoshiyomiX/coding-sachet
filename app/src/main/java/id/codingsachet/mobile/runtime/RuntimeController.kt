@@ -323,7 +323,7 @@ class RuntimeController(
      *  the guest rootfs (engine KEDUA — 2.4.2 & 1.19.6 setara, dipilih via
      *  SACHET_OC_VERSION). Idempotent; no-op pada ABI tak didukung.
      *  Biner yang sudah ada di tree TIDAK ditimpa (bisa diganti custom). */
-    private fun installOpencode() {
+    private suspend fun installOpencode() {
         val target = opencodeTarget()
         if (target == null) {
             logLine("Engine OpenCode dilewati: ABI ${BuildConfig.GUEST_TRIPLET} tidak didukung opencode resmi")
@@ -393,7 +393,7 @@ class RuntimeController(
 
     /** Versi engine OpenCode yang TERBACA dari biner (bukan konstanta):
      *  `opencode --version` → "2.4.2" / "1.19.6". null bila gagal. */
-    private fun detectOcVersion(bin: File): String? {
+    private suspend fun detectOcVersion(bin: File): String? {
         val out = StringBuilder()
         val code = runCatching {
             runGuest(listOf(bin.absolutePath, "--version"), timeoutSec = 120) { out.appendLine(it) }
