@@ -57,13 +57,19 @@ class RuntimeController(
 
         const val NODE_GUEST = "/usr/local/bin/node"
         const val SERVER_JS_GUEST = "/opt/sachet/server.js"
-        // Engine utama (opencode): biner di-vendor per-ABI (assets/opencode),
-        // diekstrak ke sini + chmod +x. oc-bridge.js (server) yang men-spawn
-        // `opencode serve` per runtime.
-        const val OC_VERSION = "2.4.2"
-        const val OC_GUEST_DIR = "/opt/sachet/opencode"
-        const val OC_GUEST_BIN = "/opt/sachet/opencode/bin/opencode"
-        const val OC_CONFIG_GUEST_DIR = "/opt/sachet/opencode/config"
+        // Engine utama (opencode): DUA ENTITAS engine setara (owner order
+        // 2026-11-29) — 2.4.2 dan 1.19.6, masing-masing biner sendiri di
+        // dalam tree (assets/opencode/<target>/<versi>/opencode). Pengguna
+        // bisa mengganti biner custom langsung dari direktori itu (taruh
+        // file `opencode` menggantikan yang ada — chmod +x dilakukan app).
+        // Pemilihan engine: env SACHET_OC_VERSION (default OC_VERSION_DEFAULT).
+        // Deteksi versi NYATA via `--version` (detectOcVersion).
+        val OC_VERSIONS = listOf("2.4.2", "1.19.6")
+        val OC_VERSION_DEFAULT = "2.4.2"
+        val OC_VERSION = OC_VERSION_DEFAULT
+        val OC_GUEST_DIR = "/opt/sachet/opencode"
+        val OC_GUEST_BIN = "/opt/sachet/opencode/bin/opencode"
+        val OC_CONFIG_GUEST_DIR = "/opt/sachet/opencode/config"
         // EVERY file the server requires at boot must be listed here: the
         // updater only copies these into the rootfs. T-ML11 incident: net.js
         // shipped inside the APK but was missing from this list, so the
@@ -251,6 +257,14 @@ class RuntimeController(
         }
     }
 
+    /** Versi engine yang dipilih untuk sesi ini (env SACHET_OC_VERSION,
+     *  default 2.4.2). KEDUA engine (2.4.2 & 1.19.6) adalah entitas setara —
+     *  dipilih eksplisit, bukan fallback otomatis. */
+    private fun ocVersion(): String {
+        val v = System.getenv("SACHET_OC_VERSION")?.trim()
+        return if (v != null && OC_VERSIONS.contains(v)) v else OC_VERSION_DEFAULT
+    }
+
     /** Target opencode untuk ABI build ini, atau null bila tidak tersedia
      *  (opencode resmi hanya linux-arm64 / linux-x64; armhf tidak ada). */
     private fun opencodeTarget(): String? = when (BuildConfig.GUEST_TRIPLET) {
@@ -259,58 +273,101 @@ class RuntimeController(
         else -> null
     }
 
-    /** Nama aset biner opencode yang benar-benar ada di APK (xz atau gz). */
-    private fun opencodeAsset(target: String): String? {
+    /** Path biner opencode DI DALAM TREE untuk versi+ABI ini:
+     *  assets/opencode/<target>/<versi>/opencode (biner tunggal, bisa
+     *  diganti manual oleh pengguna dari direktori). */
+    private fun ocTreeBin(target: String, ver: String): String = "opencode/$target/$ver/opencode"
+
+    /** Nama aset biner opencode yang benar-benar ada di APK.
+     *  1) tree langsung (assets/opencode/<target>/<versi>/opencode) — format
+     *     yang dipakai saat ini (bisa diganti custom dari direktori);
+     *  2) arsip lama (assets/opencode/opencode-<target>-<versi>.(xz|gz)) —
+     *     kompatibilitas artefak vendor lama. */
+    private fun opencodeAsset(target: String, ver: String): String? {
+        val tree = ocTreeBin(target, ver)
+        if (runCatching { app.assets.openFd(tree).length }.getOrDefault(-1L) > 0L) return tree
         for (ext in listOf("xz", "gz")) {
-            val name = "opencode/opencode-$target-$OC_VERSION.$ext"
+            val name = "opencode/opencode-$target-$ver.$ext"
             if (runCatching { app.assets.openFd(name).length }.getOrDefault(-1L) > 0L) return name
         }
         return null
     }
 
+    /** Seed biner dari APK ke tree guest bila belum ada — inilah yang membuat
+     *  pengguna bisa mengganti biner custom: setelah seed pertama, file di
+     *  `<tree>/<target>/<versi>/opencode` TIDAK ditimpa lagi (best-effort,
+     *  idempoten). */
+    private fun seedOcTree(target: String, ver: String, bin: File): Boolean {
+        val treeRel = ocTreeBin(target, ver)
+        if (bin.isFile) return true // sudah ada (mungkin custom) — jangan timpa
+        val asset = opencodeAsset(target, ver) ?: return false
+        return runCatching {
+            bin.parentFile?.mkdirs()
+            if (asset == treeRel) {
+                app.assets.open(asset).use { input -> bin.outputStream().use { input.copyTo(it) } }
+            } else {
+                val staging = File(paths.tmp, "oc-seed-$ver")
+                staging.deleteRecursively()
+                extractAsset(asset, staging) { _, _ -> }
+                val extracted = staging.walkTopDown().firstOrNull { it.isFile && it.name == "opencode" }
+                    ?: error("arsip tanpa biner opencode")
+                extracted.copyTo(bin, overwrite = true)
+                staging.deleteRecursively()
+            }
+            bin.setExecutable(true, false)
+            true
+        }.getOrDefault(false)
+    }
+
     /** Extract the vendored opencode binary + guardrails-removed config into
-     *  the guest rootfs (engine ketiga). Idempotent; no-op on unsupported ABI. */
+     *  the guest rootfs (engine KEDUA — 2.4.2 & 1.19.6 setara, dipilih via
+     *  SACHET_OC_VERSION). Idempotent; no-op pada ABI tak didukung.
+     *  Biner yang sudah ada di tree TIDAK ditimpa (bisa diganti custom). */
     private fun installOpencode() {
         val target = opencodeTarget()
         if (target == null) {
             logLine("Engine OpenCode dilewati: ABI ${BuildConfig.GUEST_TRIPLET} tidak didukung opencode resmi")
             return
         }
-        val asset = opencodeAsset(target)
-        if (asset == null) {
-            logLine("Engine OpenCode dilewati: aset biner $target tidak ada di APK")
+        val ver = ocVersion()
+        val bin = paths.host(OC_GUEST_BIN)
+        val seeded = seedOcTree(target, ver, bin)
+        if (!seeded || !bin.isFile) {
+            logLine("Engine OpenCode dilewati: biner $target/$ver tidak ada di APK (assets/opencode/$target/$ver/opencode)")
             return
         }
-        step("Memasang engine OpenCode", null)
-        val binDir = paths.host("$OC_GUEST_DIR/bin")
-        binDir.deleteRecursively()
-        binDir.mkdirs()
-        extractAsset(asset, binDir) { d, t -> step("Memasang engine OpenCode", frac(d, t), mb(d, t)) }
-        val bin = paths.host(OC_GUEST_BIN)
-        if (!bin.isFile) error("biner opencode tidak ditemukan setelah ekstraksi ($asset)")
         bin.setExecutable(true, false)
+        step("Memasang engine OpenCode", null)
         // Config 'Hapus Guardrails' (permission=allow) — lihat AUDIT-OPENCODE.md §9.
         val cfgDir = paths.host(OC_CONFIG_GUEST_DIR)
         cfgDir.mkdirs()
         val cfgText = app.assets.open("opencode/opencode-config.json").bufferedReader().readText()
         File(cfgDir, "opencode.json").writeText(cfgText)
         writeOcMarker()
-        logLine("Engine OpenCode terpasang: $OC_GUEST_BIN (guardrails removed, $target)")
+        val det = detectOcVersion(bin)
+        logLine("Engine OpenCode siap: $OC_GUEST_BIN (engine $ver, guardrails removed, $target, versi terdeteksi ${det ?: "?"})")
     }
 
     private fun ensureOpencode() {
         if (opencodeTarget() == null) return
-        val marker = paths.host("$OC_GUEST_DIR/.version-${BuildConfig.VERSION_CODE}")
+        val ver = ocVersion()
         val bin = paths.host(OC_GUEST_BIN)
         val cfg = paths.host("$OC_CONFIG_GUEST_DIR/opencode.json")
-        if (bin.isFile && cfg.isFile && marker.isFile) return
+        // Marker membawa versi yang dipilih; ganti pilihan (SACHET_OC_VERSION)
+        // atau ganti biner custom → marker tidak cocok → seed ulang (biner
+        // yang sudah ada TIDAK ditimpa).
+        val marker = paths.host("$OC_GUEST_DIR/.version-${BuildConfig.VERSION_CODE}")
+        val markerOk = marker.isFile && marker.readText().trim() == "oc-$ver"
+        if (bin.isFile && cfg.isFile && markerOk) return
         installOpencode()
     }
 
     private fun writeOcMarker() {
         val dir = paths.host(OC_GUEST_DIR)
         dir.listFiles()?.filter { it.name.startsWith(".version-") }?.forEach { it.delete() }
-        File(dir, ".version-${BuildConfig.VERSION_CODE}").writeText("oc-$OC_VERSION")
+        // Marker = versi yang DIPILIH (bukan hasil deteksi) — perubahan pilihan
+        // atau biner custom memicu seed ulang tanpa menimpa biner yang ada.
+        File(dir, ".version-${BuildConfig.VERSION_CODE}").writeText("oc-${ocVersion()}")
     }
 
     /** Copy the shared libraries bundled in the APK into the guest rootfs. */
@@ -332,6 +389,17 @@ class RuntimeController(
             else -> "libatomic-arm64.so"
         }
         else -> name
+    }
+
+    /** Versi engine OpenCode yang TERBACA dari biner (bukan konstanta):
+     *  `opencode --version` → "2.4.2" / "1.19.6". null bila gagal. */
+    private fun detectOcVersion(bin: File): String? {
+        val out = StringBuilder()
+        val code = runCatching {
+            runGuest(listOf(bin.absolutePath, "--version"), timeoutSec = 120) { out.appendLine(it) }
+        }.getOrDefault(-1)
+        if (code != 0) return null
+        return Regex("""opencode v(\d+\.\d+\.\d+)""").find(out.toString())?.groupValues?.get(1)
     }
 
     private suspend fun smokeTest() {
@@ -361,7 +429,8 @@ class RuntimeController(
                 runGuest(listOf(OC_GUEST_BIN, "--version"), timeoutSec = 120) { ocOut.appendLine(it) }
             }.getOrDefault(-1)
             if (ocCode == 0 && ocOut.toString().contains("opencode v")) {
-                logLine("OpenCode: ${ocOut.trim()}")
+                val ver = detectOcVersion(paths.host(OC_GUEST_BIN))
+                logLine("OpenCode: ${ocOut.trim()} (versi terdeteksi ${ver ?: "?"})")
             } else {
                 logLine("PERINGATAN OpenCode --version gagal (kode $ocCode) — engine oc mungkin tak jalan")
             }

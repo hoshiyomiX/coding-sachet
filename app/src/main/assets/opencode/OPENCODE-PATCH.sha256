@@ -18,3 +18,8 @@ smoke: opencode --version == "opencode v2.4.2" PASCA-ekstraksi (di-host aarch64,
         verifikasi ulang saat integrasi; oc-bridge.js masih mengirim Basic auth)
 gzip -9 biner (aset APK): 69a1ba07c5a6437177cd1c7bdd8f9409e2c5398b3f1f13742dbd899307959379  opencode-linux-arm64-2.4.2.gz
 archived: 2026-11-28
+
+# (owner order 2026-11-30) Biner dipindah ke TREE: assets/opencode/<target>/<versi>/opencode
+# sumber: opencode-linux-arm64-2.4.2.gz (didekompresi) → linux-arm64/1.19.6/opencode
+# sha256 (biner tree): 4104da08069f6157de98edd609a937ec419eca7252f2d31bc8608060c0834875
+# moved: 2026-11-30

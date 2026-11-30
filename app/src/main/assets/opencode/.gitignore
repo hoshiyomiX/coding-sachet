@@ -1,2 +1,6 @@
 *.xz
 *.gz
+# Biner tree (besar ~257MB) TIDAK di-commit — ditaruh manual/vendor untuk
+# swap custom. Direktori + opencode-config.json tetap ter-track.
+linux-arm64/*/opencode
+linux-x64/*/opencode

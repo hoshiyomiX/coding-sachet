@@ -130,7 +130,7 @@ describe('T-ML71 fase macet tanpa terminal', () => {
 });
 
 describe('T-ML82 dual-model ke harness: agent config + switchAgent (bukan suntikan prompt)', () => {
-  test('opencode.json membawa 2 agent harness; field systemPrompt legacy dihapus', () => {
+  test('opencode.json membawa 2 agent harness (2.4.2); field systemPrompt legacy dihapus', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-role-'));
     try {
       writeOpencodeConfig(dir, {
@@ -140,7 +140,7 @@ describe('T-ML82 dual-model ke harness: agent config + switchAgent (bukan suntik
         executor: 'ngodeai/glm-5.3-flash', // dual-model aktif
       });
       const spec = JSON.parse(fs.readFileSync(path.join(dir, 'opencode', 'opencode.json'), 'utf8'));
-      assert.strictEqual(spec.systemPrompt, undefined, 'systemPrompt tidak ada di skema config v2.2.0 — jangan ditulis lagi');
+      assert.strictEqual(spec.systemPrompt, undefined, 'mode harness (2.4.2): systemPrompt legacy tidak ditulis');
       assert.ok(spec.agent, 'kunci agent (AgentConfig resmi) harus ada');
       assert.ok(spec.agent[OC_AGENT_ORCH], 'agent orchestrator terdaftar');
       assert.ok(spec.agent[OC_AGENT_EXEC], 'agent executor terdaftar');
@@ -148,6 +148,28 @@ describe('T-ML82 dual-model ke harness: agent config + switchAgent (bukan suntik
       assert.ok(spec.agent[OC_AGENT_ORCH].prompt.startsWith(OC_SYSTEM_PROMPT), 'prompt orchestrator dibangun dari basis netral');
       assert.ok(spec.agent[OC_AGENT_EXEC].prompt.startsWith(OC_SYSTEM_PROMPT), 'prompt executor dibangun dari basis netral');
       assert.ok(spec.agent[OC_AGENT_ORCH].mode === 'primary' && spec.agent[OC_AGENT_EXEC].mode === 'primary', 'kedua agent primary (bisa memimpin turn)');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // (owner order 2026-11-29) Fallback 1.19.6: tanpa kunci `agent` & tanpa
+  // experimental.todo → systemPrompt netral (mode single-role koheren).
+  test('caps 1.19.6: tanpa agent/experimental, systemPrompt netral dipakai', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-legacy-'));
+    try {
+      writeOpencodeConfig(dir, {
+        provider: { label: 'ngodeai', baseUrl: 'https://llm.ngodeai.net/v1' },
+        model: 'm', apiKey: 'k', executor: 'm-exec',
+        caps: { sessionAgent: false, configAgent: false, todoFlag: false },
+      });
+      const spec = JSON.parse(fs.readFileSync(path.join(dir, 'opencode', 'opencode.json'), 'utf8'));
+      assert.strictEqual(spec.agent, undefined, 'kunci agent TIDAK ditulis pada engine 1.19.6');
+      assert.strictEqual(spec.experimental, undefined, 'experimental.todo TIDAK ditulis pada 1.19.6');
+      assert.strictEqual(spec.systemPrompt, OC_SYSTEM_PROMPT, 'systemPrompt netral (tanpa peran) untuk mode single-role');
+      assert.ok(!/ORCHESTRATOR|EXECUTOR/.test(spec.systemPrompt), 'basis netral bebas klaim peran');
+      assert.ok(spec.permission && spec.permission.bash === 'allow', 'permission tetap allow');
+      assert.ok(spec.provider.sachet, 'provider gateway tetap ditulis');
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -193,11 +215,11 @@ describe('T-ML82 dual-model ke harness: agent config + switchAgent (bukan suntik
   });
 
   test('T-ML81: prompt hanya menyebut tool yang benar-benar ada di engine oc (anti artefak legacy)', () => {
-    // Bukti probe biner v2.2.0: tool `todo` (custom) tidak ada; `todoread`
-    // tidak ada; `todowrite` ada tapi experimental (default OFF).
+    // Bukti probe biner: tool `todo` (custom) tidak ada; `todoread`
+    // tidak ada; `todowrite` ada tapi experimental (default OFF) pada 2.4.2.
     for (const p of [OC_SYSTEM_PROMPT, OC_ORCH_ROLE, OC_EXEC_ROLE]) {
       assert.ok(!/\btodo\b(?!write)/.test(p), 'nama tool legacy "todo" (tanpa write) tidak boleh ada di prompt');
-      assert.ok(!/todoread/.test(p), 'todoread tidak ada di engine v2.2.0');
+      assert.ok(!/todoread/.test(p), 'todoread tidak ada di engine oc');
       assert.ok(!/read_file|read_lines|write_file|list_dir/.test(p), 'nama tool engine legacy tidak boleh ada');
     }
     assert.ok(OC_SYSTEM_PROMPT.includes('todowrite'), 'system prompt menyebut todowrite (tool asli engine)');

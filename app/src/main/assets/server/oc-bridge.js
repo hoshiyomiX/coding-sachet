@@ -1,19 +1,23 @@
 'use strict';
-// oc-bridge.js — engine KETIGA: jembatan OpenCode (v2.2.0, di-vendor + patch
-// evil "Hapus Guardrails" via scripts/vendor-opencode.sh).
+// oc-bridge.js — engine KETIGA: jembatan OpenCode. DUA ENTITAS engine setara
+// (2.4.2 & 1.19.6, dipilih via SACHET_OC_VERSION; biner di
+// assets/opencode/<target>/<versi>/opencode) — lihat detectCaps.
 //
 // Menjalankan `opencode serve` sebagai CHILD PROCESS di dalam guest proot,
 // dikendalikan lewat HTTP (Basic auth, base path /api), lalu menerjemahkan
 // event SSE OpenCode menjadi event SSE yang SUDAH dipakai aplikasi —
 // ChatScreen/ChatEngine TIDAK berubah sama sekali (kontrak SSE tetap sama).
 //
-// Kontrak API v2.2.0 (DIVERIFIKASI LIVE di guest proot, lihat AUDIT-OPENCODE.md):
+// Kontrak API (diverifikasi live; lihat AUDIT-OPENCODE.md). 2.4.2 & 1.19.6
+// adalah dua engine setara; 1.19.6 tidak punya endpoint /agent & kunci config
+// `agent` → detectCaps menurunkan kapabilitas (dual-model degradasi):
 //   auth      : HTTP Basic base64("opencode:" + OPENCODE_SERVER_PASSWORD)
 //   boot      : spawn `opencode serve --hostname 127.0.0.1 --port <p>`;
 //               health = GET /api/config → 200
 //   sesi      : POST /api/session {title, model:{providerID,id}} → {data:{id}}
 //   prompt    : POST /api/session/:id/prompt {text}
 //   model     : POST /api/session/:id/model {model:{providerID,id}} → 204 (switch)
+//   agent     : POST /api/session/:id/agent {agent} → 204 (2.4.2 saja)
 //   interrupt : POST /api/session/:id/interrupt
 //   event     : GET /api/event  (SSE global; data:{id,type,created,data,...})
 //
@@ -39,10 +43,12 @@
 // Dual-model (pembagian kerja per-misi): orchestrator = thinking + planning;
 // executor = read/write/tool/terminal (menjalankan seluruh rencana). Run
 // orchestrator selesai NATURAL (tidak di-interrupt); bila fase perencanaan
-// memakai tool (indikasi tugas eksekusi), bridge POST /model → executor lalu
-// re-prompt. Tanpa tool = tanpa handoff → model murah tidak dipanggil untuk
-// tanya-jawab murni (hemat). Batas v1: executor satu provider dengan
-// orchestrator (satu API key per run).
+// memakai tool (indikasi tugas eksekusi), bridge switch agent+model → executor
+// lalu re-prompt. Pada 1.19.6 (tanpa agent harness) dual-model DEGRADASI:
+// executor memimpin langsung (satu peran koheren) — lihat dualMode. Tanpa
+// tool = tanpa handoff → model murah tidak dipanggil untuk tanya-jawab murni
+// (hemat). Batas v1: executor satu provider dengan orchestrator (satu API key
+// per run).
 
 const { spawn } = require('child_process');
 const http = require('http');
@@ -58,6 +64,14 @@ const STATE_DIR = process.env.SACHET_OC_STATE_DIR || '/opt/sachet/opencode/bridg
 // Provider id di sisi OpenCode untuk gateway app (OpenAI-compatible). Satu
 // serve = satu provider app, jadi id tetap "sachet" aman.
 const OC_PROVIDER_ID = 'sachet';
+// Deteksi versi engine (owner order 2026-11-29): DUA ENTITAS engine setara —
+// 2.4.2 & 1.19.6 (biner masing-masing di assets/opencode/<target>/<versi>/).
+// Keduanya dipilih eksplisit (SACHET_OC_VERSION); tidak ada fallback. Fitur
+// yang beda antar engine (agent harness /api/session/:id/agent, `agent` di
+// config, experimental.todo) TIDAK diasumsikan ada — bridge memprobe
+// /openapi.json + --version sekali per serve dan menurunkan `caps`
+// (sessionAgent, configAgent, todoFlag). Lihat detectCaps di ensureServe.
+const OC_KNOWN_VERSIONS = ['2.4.2', '1.19.6'];
 
 function envInt(name, dflt) {
   const v = Number(process.env[name]);
@@ -66,7 +80,7 @@ function envInt(name, dflt) {
 const RETRY_DELAY_MS = envInt('SACHET_OC_RETRY_DELAY_MS', 15000);
 const RETRY_MAX = envInt('SACHET_OC_RETRY_MAX', 2);
 // Diam lebih dari SILENCE_MS tanpa event apa pun → anggap run selesai (OpenCode
-// v2.2.0 tidak selalu mengirim session.execution.succeeded pada run sukses).
+// tidak selalu mengirim session.execution.succeeded pada run sukses).
 const SILENCE_MS = envInt('SACHET_OC_SILENCE_MS', 60000);
 // T-ML71: saat tool masih dieksekusi (bash/apt panjang), OpenCode TIDAK
 // mengirim event apa pun — diam 60s generation TIDAK boleh membunuh run di
@@ -165,15 +179,18 @@ const OC_EXEC_ROLE =
   'summary of what was done.';
 
 /** Definisi agent harness untuk opencode.json — kunci `agent` (config
- *  AgentConfig v2.2.0: prompt/mode/permission; prompt agent menjadi system
- *  prompt turn via agent.system — diverifikasi di biner: `system:[agent.system
- *  ?? buildPrompt(tools)]`). Mode "primary" + tanpa model = model sesi yang
+ *  AgentConfig pada engine 2.4.2; 1.19.6 tidak punya kunci ini → lihat caps):
+ *  prompt/mode/permission; prompt agent menjadi system prompt turn via
+ *  agent.system — diverifikasi di biner: `system:[agent.system ??
+ *  buildPrompt(tools)]`). Mode "primary" + tanpa model = model sesi yang
  *  aktif dipakai (bridge mengganti model via /api/session/{id}/model).
  *  Basis netral (OC_SYSTEM_PROMPT) disusul peran spesifik — SATU system
  *  prompt koheren per fase, bukan dua peran bertabrakan di histori pesan. */
 /** T-ML82: system prompt ringkas netral — BASIS peran untuk agent harness,
- *  bukan lagi field `systemPrompt` config (field itu tidak ada di skema
- *  v2.2.0 — dulu ditulis tapi diabaikan engine). Kini teks ini jadi PREFIK
+ *  bukan lagi field `systemPrompt` config pada engine ber-agent (field itu
+ *  tidak ada di skema 2.4.2 — dulu ditulis tapi diabaikan engine). Pada
+ *  1.19.6 (tanpa kunci `agent`) teks ini dipakai sebagai `systemPrompt`
+ *  (mode single-role). Kini teks ini jadi PREFIK
  *  prompt kedua agent harness (orchestrator + executor) sehingga aturan
  *  lingkungan + protokol coding selalu hidup di system prompt turn
  *  (agent.system), disusul peran spesifik.
@@ -279,7 +296,11 @@ function writeState(dir, st) {
  *  [options] = field OpenAI-compatible terstruktur dari Settings (Konfigurasi
  *  JSON) — temperature/top_p/max_tokens diteruskan ke spec model OpenCode
  *  (model settings AI SDK). */
-function writeOpencodeConfig(dir, { provider, model, apiKey, executor, options }) {
+function writeOpencodeConfig(dir, { provider, model, apiKey, executor, options, caps }) {
+  const c = caps || {};
+  // Mode single-role (fallback 1.19.6 / tanpa agent harness): system prompt
+  // netral (tanpa peran) — agent bawaan OpenCode memakainya apa adanya.
+  const systemPrompt = c.configAgent === false ? OC_SYSTEM_PROMPT : undefined;
   const models = { [model]: { name: model } };
   if (executor && executor !== model) models[executor] = { name: executor };
   const settings = sanitizeModelSettings(options);
@@ -291,21 +312,21 @@ function writeOpencodeConfig(dir, { provider, model, apiKey, executor, options }
     // Path B: system prompt ringkas mengganti built-in OpenCode (~4,8K tok
     // baseline) → biaya per-task turun drastis. APPEND_SYSTEM masih dikirim
     // per-turn di prompt (non-fresh sesi) sebagai pelengkap bahasa+disiplin.
-    // T-ML82: systemPrompt HAPUS dari spec — field itu TIDAK ADA di skema
-    // config v2.2.0 (diverifikasi probe biner: Config.Info tanpa systemPrompt;
-    // DULU diabaikan diam-diam oleh engine, jadi prompt bawaan OpenCode yang
-    // panjang tetap jalan + peran dual-model hanya bisa via suntikan teks
-    // pesan → instruksi ganda). Peran sekarang hidup di agent harness: kunci
-    // `agent` (AgentConfig resmi: prompt/mode) — prompt agent menjadi system
-    // prompt turn (agent.system) dan disetel per-fase via /api/session/{id}/agent.
-    agent: OC_AGENTS,
-    // (Audit artefak 2026-11-29) `todowrite` = tool EKSPERIMENTAL v2.2.0 —
-    // default OFF (bukti probe biner: "Enable the experimental todowrite
-    // tool. Defaults to false."). Tanpa flag ini, prompt yang menyebut
-    // todowrite memicu "Unknown tool" → putaran mati seperti insiden
-    // read_file yang tidak ada di engine ini. `todoread` TIDAK ADA di v2.2.0 (0 hit di
-    // biner) → dihapus dari permission.
-    experimental: { todo: true },
+    // T-ML82: pada engine ber-agent (2.4.2) peran hidup di agent harness
+    // (kunci `agent`), BUKAN field `systemPrompt` (tidak ada di skema; dulu
+    // diabaikan diam-diam → instruksi ganda). Pada 1.19.6 (tanpa `agent`)
+    // `systemPrompt` dipakai sebagai gantinya (mode single-role koheren).
+    ...(systemPrompt ? { systemPrompt } : {}),
+    // (owner order 2026-11-29) Multi-versi: `agent`/experimental.todo hanya
+    // ditulis bila caps.biner mendukungnya (2.4.2). Pada 1.19.6 kunci ini
+    // dihilangkan → agent bawaan OpenCode + degradasi terkendali (lihat
+    // runOcChat: dual-model fallback ke satu peran koheren).
+    ...(c.configAgent === false ? {} : { agent: OC_AGENTS }),
+    // `todowrite` = tool EKSPERIMENTAL (default OFF) pada engine yang
+    // mengenalnya — tanpa flag ini prompt yang menyebut todowrite memicu
+    // "Unknown tool" → putaran mati. Pada 1.19.6 (caps.todoFlag=false)
+    // flag dihilangkan.
+    ...(c.todoFlag === false ? {} : { experimental: { todo: true } }),
     permission: {
       bash: 'allow', edit: 'allow', write: 'allow', read: 'allow',
       list: 'allow', glob: 'allow', grep: 'allow', task: 'allow',
@@ -464,6 +485,32 @@ async function killServe() {
   log.dbg('oc', `serve ${a.keyhash} dihentikan (${Date.now() - t0}ms)`);
 }
 
+/** Deteksi kemampuan engine dari /openapi.json (sekali per serve).
+ *  Multi-versi (owner order 2026-11-29): 2.4.2 punya endpoint
+ *  `/api/session/{id}/agent` + kunci config `agent` + experimental.todo;
+ *  1.19.6 tidak → bridge menurunkan caps dan degradasi terkendali.
+ *  Default = konservatif (semua fitur baru AKTIF) agar engine baru tidak
+ *  kehilangan dual-model; probe yang gagal/tidak meyakinkan → default. */
+async function detectCaps(port, password, version) {
+  const caps = { sessionAgent: true, configAgent: true, todoFlag: true };
+  const r = await ocRequest(port, password, 'GET', '/openapi.json', null, 8000);
+  if (r.status !== 200 || !r.body) return caps;
+  let spec;
+  try { spec = JSON.parse(r.body); } catch { return caps; }
+  const paths = (spec && spec.paths) || {};
+  caps.sessionAgent = !!paths['/api/session/{id}/agent'];
+  // Kunci config `agent` tidak selalu muncul di openapi (skema longgar) —
+  // makanya 1.19.6 dikenali dari ABSENNYA endpoint agent (cukup untuk
+  // menonaktifkan penulisan `agent` di opencode.json).
+  caps.configAgent = caps.sessionAgent;
+  // experimental.todo: 1.19.6 tidak mengenalnya → jangan tulis flag (mencegah
+  // "unknown config key" pada versi lama). Versi dibaca dari --version bila
+  // tersedia; fallback deteksi dari info.version openapi.
+  const v = String(version || (spec.info && spec.info.version) || '');
+  caps.todoFlag = !/\b1\.19\./.test(v);
+  return caps;
+}
+
 /** Pastikan serve untuk kunci ini hidup & sehat. Melempar bila biner hilang. */
 async function ensureServe({ apiKey, providerId, model, executor, workdir, options }) {
   const key = sessionKey(providerId, model, executor, workdir, sha(apiKey).slice(0, 12));
@@ -478,7 +525,6 @@ async function ensureServe({ apiKey, providerId, model, executor, workdir, optio
   if (!provider) throw new Error(`Provider tidak dikenal: ${providerId}`);
 
   await killServe();
-  writeOpencodeConfig(dir, { provider, model, apiKey, executor, options });
 
   const port = await freePort();
   const password = crypto.randomBytes(24).toString('base64url');
@@ -505,8 +551,33 @@ async function ensureServe({ apiKey, providerId, model, executor, workdir, optio
   proc.stdout.on('data', (d) => {
     for (const line of String(d).split('\n')) if (line.trim()) log.dbg('oc', 'serve:', line.slice(0, 200));
   });
-  const entry = { key, keyhash, dir, proc, port, password, errTail: () => errTail };
+  const entry = { key, keyhash, dir, proc, port, password, errTail: () => errTail, caps: null, version: null };
   active = entry;
+
+  // Versi biner NYATA (bukan konstanta): `opencode --version` → "2.4.2" /
+  // "1.19.6". Dipakai detectCaps untuk menonaktifkan flag versi-lama.
+  try {
+    const vout = await new Promise((resolve) => {
+      let s = '';
+      const vp = spawn(OC_BIN, ['--version'], { stdio: ['ignore', 'pipe', 'pipe'] });
+      vp.stdout.setEncoding('utf8'); vp.stdout.on('data', (d) => { s += d; });
+      vp.stderr.setEncoding('utf8'); vp.stderr.on('data', () => {});
+      vp.on('error', () => resolve(''));
+      vp.on('close', () => resolve(s));
+      setTimeout(() => { try { vp.kill(); } catch { /* ignore */ } resolve(s); }, 8000);
+    });
+    const m = /opencode v(\d+\.\d+\.\d+)/.exec(String(vout));
+    if (m) entry.version = m[1];
+    // Fallback deteksi: bila --version gagal (biner non-standar/custom),
+    // baca dari build info yang ter-embed (opsional per biner).
+    if (!entry.version) {
+      try {
+        const bin = fs.readFileSync(OC_BIN);
+        const vm = /opencode v(\d+\.\d+\.\d+)/.exec(bin.toString('latin1').slice(0, 4_000_000));
+        if (vm) entry.version = vm[1];
+      } catch { /* biner tak terbaca → caps default */ }
+    }
+  } catch { /* versi tidak diketahui → caps default */ }
 
   // Health: GET /api/config → 200 (Basic). Maks ~30s (cold start Bun).
   const deadline = Date.now() + 30000;
@@ -516,7 +587,16 @@ async function ensureServe({ apiKey, providerId, model, executor, workdir, optio
       throw new Error(`opencode serve keluar saat boot (kode ${proc.exitCode})${errTail ? ' — ' + errTail.slice(-300) : ''}`);
     }
     const r = await ocRequest(port, password, 'GET', '/api/config', null, 4000);
-    if (r.status === 200) { log.dbg('oc', `serve ${keyhash} siap`); return entry; }
+    if (r.status === 200) {
+      // Probe kemampuan sekali; gagal/tidak meyakinkan → default konservatif.
+      const dflt = { sessionAgent: true, configAgent: true, todoFlag: true };
+      entry.caps = await detectCaps(port, password, entry.version).catch(() => dflt);
+      // Config ditulis ULANG dengan caps final (agent/experimental.todo hanya
+      // bila didukung; systemPrompt netral pada mode single-role 1.19.6).
+      writeOpencodeConfig(dir, { provider, model, apiKey, executor, options, caps: entry.caps });
+      log.dbg('oc', `serve ${keyhash} siap (versi ${entry.version || '?'}, caps agent=${entry.caps.sessionAgent} todo=${entry.caps.todoFlag})`);
+      return entry;
+    }
     await new Promise((res) => setTimeout(res, 400));
   }
   await killServe();
@@ -529,8 +609,8 @@ async function ensureServe({ apiKey, providerId, model, executor, workdir, optio
  *  state: { msgs:Map messageID→akumulator, emitted:Set, dualExecutor,
  *           executorHanded, handoffPending, added, emit }
  *
- *  OpenCode v2.2.0 (diverifikasi live di guest proot) emits event SSE dengan
- *  tipe:
+ *  OpenCode (2.4.2 = biner yang di-vendor; 1.19.6 = fallback) emits event
+ *  SSE dengan tipe:
  *    session.reasoning.started/delta/ended  — rantai reasoning
  *    session.text.started/delta/ended        — teks jawaban
  *    session.tool.input.started              — input tool mulai {id, name}
@@ -636,7 +716,7 @@ function translate(rec, st) {
       // Dua flag beda makna: `executorHanded` = latch satu arah seumur run
       // (mencegah tool-call milik EXECUTOR memicu handoff ulang);
       // `handoffPending` = sinyal sementara yang dikonsumsi runOcChat.
-      // Normalisasi finish reason: OpenCode v2.2.0 mengirim `finish:"tool-calls"`
+      // Normalisasi finish reason: OpenCode 2.4.2 mengirim `finish:"tool-calls"`
       // + `rawFinish:"tool_calls"`; varian lain bisa hanya `tool_calls`
       // (underscore). Sinyal handoff tidak boleh rancu oleh beda penulisan.
       const finish = (d.finish || d.rawFinish || '').replace(/_/g, '-');
@@ -723,7 +803,8 @@ function translate(rec, st) {
 }
 function newAcc() { return { text: '', thinking: '', toolCalls: [], results: new Map(), toolIndex: {} }; }
 
-/** Deteksi event terminal run dari OpenCode v2.2.0. Beberapa nama bisa
+/** Deteksi event terminal run dari OpenCode (2.4.2; 1.19.6 memakai nama
+ *  yang sama). Beberapa nama bisa
  *  bervariasi minor antar patch — coba sekelompok kemungkinan agar run tidak
  *  pernah menggantung karena nama event yang tidak dikenal. */
 function isTerminalEvent(rec) {
@@ -828,6 +909,15 @@ async function runOcChat({ apiKey, providerId, model, executor, messages, option
     const entry = await ensureServe({ apiKey, providerId, model, executor, workdir: wd, options });
     const { port, password } = entry;
     const dualExecutor = executor && executor !== model ? executor : null;
+    // (owner order 2026-11-29) DUA ENTITAS engine setara (2.4.2 & 1.19.6):
+    // keduanya memakai jalur harness bila engine mendukung /agent; 1.19.6
+    // (tanpa /agent) degradasi ke executor tunggal — satu peran koheren,
+    // tanpa fase orchestrator yang akan menunggu instruksi.
+    const caps = entry.caps || {};
+    const useHarness = caps.sessionAgent !== false && caps.configAgent !== false;
+    const dualMode = !!dualExecutor && useHarness;
+    if (dualExecutor)
+      log.inf('oc', `engine ${entry.version || '?'} — dual-model ${dualMode ? 'harness (orchestrator+executor)' : 'degradasi executor tunggal (engine tanpa /agent)'}`);
 
     // Sesi: buat baru bila belum ada / kosong. T-ML82: agent harness diset
     // di sini (orchestrator memimpin run) — bukan lagi lewat suntikan teks.
@@ -838,12 +928,12 @@ async function runOcChat({ apiKey, providerId, model, executor, messages, option
         {
           title: 'sachet',
           model: { providerID: OC_PROVIDER_ID, id: model },
-          ...(dualExecutor ? { agent: OC_AGENT_ORCH } : {}),
+          ...(dualMode ? { agent: OC_AGENT_ORCH } : {}),
         });
       if (r.status !== 200 && r.status !== 201) throw new Error(`buat sesi gagal: HTTP ${r.status} ${r.body.slice(0, 160)}`);
       sid = JSON.parse(r.body).data.id;
       st.sid = sid;
-      log.inf('oc', `sesi baru ${sid} (gen=${st.gen})${dualExecutor ? ` agent=${OC_AGENT_ORCH}` : ''}`);
+      log.inf('oc', `sesi baru ${sid} (gen=${st.gen})${dualMode ? ` agent=${OC_AGENT_ORCH}` : ''}`);
     } else if (dualExecutor) {
       // T-ML70/T-ML82: switch model + agent ke ORCHESTRATOR PERSISTEN di
       // sesi OpenCode. Sesi yang dipakai ulang masih membawa model+agent
@@ -855,12 +945,14 @@ async function runOcChat({ apiKey, providerId, model, executor, messages, option
         log.wrn('oc', `reset model ke orchestrator gagal: HTTP ${mr.status} ${mr.body.slice(0, 120)}`);
       else
         log.inf('oc', `model sesi direset ke orchestrator ${model} (sesi dipakai ulang)`);
-      const ar = await ocRequest(port, password, 'POST', `/api/session/${sid}/agent`,
-        { agent: OC_AGENT_ORCH }, 15000);
-      if (ar.status !== 204 && ar.status !== 200)
-        log.wrn('oc', `reset agent ke orchestrator gagal: HTTP ${ar.status} ${ar.body.slice(0, 120)}`);
-      else
-        log.inf('oc', `agent sesi direset ke ${OC_AGENT_ORCH} (sesi dipakai ulang)`);
+      if (useHarness) {
+        const ar = await ocRequest(port, password, 'POST', `/api/session/${sid}/agent`,
+          { agent: OC_AGENT_ORCH }, 15000);
+        if (ar.status !== 204 && ar.status !== 200)
+          log.wrn('oc', `reset agent ke orchestrator gagal: HTTP ${ar.status} ${ar.body.slice(0, 120)}`);
+        else
+          log.inf('oc', `agent sesi direset ke ${OC_AGENT_ORCH} (sesi dipakai ulang)`);
+      }
     }
 
     // T-ML82: prompt per-turn MURNI — tanpa suntikan peran. Peran hidup di
@@ -886,7 +978,7 @@ async function runOcChat({ apiKey, providerId, model, executor, messages, option
     const tstate = {
       msgs: new Map(),
       dualExecutor, executorHanded: false, handoffPending: false, added,
-      emit, port, password, sid,
+      emit, port, password, sid, caps,
       activityAt: 0, // T-ML79: timestamp event run-aktivitas terakhir (translate)
     };
 
@@ -1037,6 +1129,20 @@ async function runOcChat({ apiKey, providerId, model, executor, messages, option
     };
 
     try {
+      // (owner order 2026-11-29) Fallback 1.19.6 tanpa agent harness:
+      // dual-model tidak mungkin → executor langsung memimpin (satu peran
+      // koheren), tanpa fase orchestrator yang akan menunggu instruksi.
+      if (dualExecutor && !dualMode) {
+        const mr = await ocRequest(port, password, 'POST', `/api/session/${sid}/model`,
+          { model: { providerID: OC_PROVIDER_ID, id: dualExecutor } }, 15000);
+        if (mr.status !== 204 && mr.status !== 200)
+          log.wrn('oc', `set model eksekusi langsung gagal: HTTP ${mr.status} ${mr.body.slice(0, 120)}`);
+        else {
+          log.inf('oc', `dual-model non-harness: executor ${dualExecutor} memimpin langsung (engine tanpa /agent)`);
+          emit({ type: 'model', model: dualExecutor, role: 'executor' });
+        }
+        tstate.dualExecutor = null; // tidak ada handoff (tak ada orchestrator)
+      }
       await sendPrompt(prompt);
       await runPhase(prompt);
 
@@ -1047,7 +1153,7 @@ async function runOcChat({ apiKey, providerId, model, executor, messages, option
       // T-ML82: switch AGENT (session.switchAgent — system prompt peran
       // executor) + switch MODEL (otak eksekusi); prompt re-prompt kini
       // MURNI (tanpa teks "kamu executor" — peran sudah di agent harness).
-      if (tstate.handoffPending && dualExecutor && terminal && terminal.type !== 'error') {
+      if (tstate.handoffPending && dualExecutor && dualMode && terminal && terminal.type !== 'error') {
         let switchOk = true;
         const ar = await ocRequest(port, password, 'POST', `/api/session/${sid}/agent`,
           { agent: OC_AGENT_EXEC }, 15000);
@@ -1188,5 +1294,5 @@ module.exports = {
   ocBundleAvailable,
   parseDualConfig,
   killServe,
-  _internals: { canonicalMsg, hashPrefix, promptFor, writeOpencodeConfig, sanitizeModelSettings, isRetryableError, APPEND_SYSTEM, OC_SYSTEM_PROMPT, OC_AGENTS, OC_AGENT_ORCH, OC_AGENT_EXEC, OC_ORCH_ROLE, OC_EXEC_ROLE, translate, newAcc, isTerminalEvent, terminalError, isBusyRejection, interruptSession, SILENCE_MS, TOOL_SILENCE_MS, FIRST_EVENT_MS, silenceBudget, openEventStream },
+  _internals: { canonicalMsg, hashPrefix, promptFor, writeOpencodeConfig, sanitizeModelSettings, isRetryableError, APPEND_SYSTEM, OC_SYSTEM_PROMPT, OC_AGENTS, OC_AGENT_ORCH, OC_AGENT_EXEC, OC_ORCH_ROLE, OC_EXEC_ROLE, translate, newAcc, isTerminalEvent, terminalError, isBusyRejection, interruptSession, SILENCE_MS, TOOL_SILENCE_MS, FIRST_EVENT_MS, silenceBudget, openEventStream, detectCaps, OC_KNOWN_VERSIONS },
 };

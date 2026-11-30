@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
-# vendor-opencode.sh — vendor biner opencode RESMI (sst/opencode, MIT, versi di-pin)
-# + custom patch evil (fitur evil-opencode) yang membuatnya bisa dieksekusi di
-# lingkungan Android W^X, lalu mengemasnya untuk assets APK.
+# vendor-opencode.sh — vendor biner opencode RESMI (sst/opencode, MIT, versi
+# di-pin) + custom patch evil (fitur evil-opencode) yang membuatnya bisa
+# dieksekusi di lingkungan Android W^X, lalu menaruhnya DI DALAM TREE:
+#   assets/opencode/<target>/<versi>/opencode
+# (satu file biner per engine — 2.4.2 & 1.19.6 = entitas setara; pengguna
+# bisa mengganti biner custom langsung dari direktori).
 #
 # PATCH EVIL (reproducible, 4 byte): segmen ELF PT_GNU_STACK di-flip dari RW
 # ke RX (PF_X diset). GNU_STACK executable membuat kernel menandai stack proses
@@ -16,13 +19,14 @@
 # Pemakaian:
 #   scripts/vendor-opencode.sh [arm64-v8a|x86_64]
 # Env:
-#   OC_VERSION            (default 2.2.0 — versi yang dipatch evil-opencode)
+#   OC_VERSION            (default 2.4.2; engine kedua = 1.19.6:
+#                        OC_VERSION=1.19.6 — keduanya entitas setara)
 #   SACHET_OC_TARBALL     path tarball yang sudah terunduh (cache; tetap
 #                         diverifikasi terhadap SHA256SUMS)
 #   SACHET_OC_SKIP_SMOKE  =1 lewati smoke test eksekusi (host non-linux-arm64)
 set -euo pipefail
 
-OC_VERSION="${OC_VERSION:-2.2.0}"
+OC_VERSION="${OC_VERSION:-2.4.2}"
 ABI="${1:-arm64-v8a}"
 case "$ABI" in
   arm64-v8a) OC_TARGET="linux-arm64" ;;
@@ -34,6 +38,8 @@ esac
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 OUT_DIR="${REPO}/app/src/main/assets/opencode"
+# Biner final: <assets>/<target>/<versi>/opencode (tree langsung).
+TREE_DIR="${OUT_DIR}/${OC_TARGET}/${OC_VERSION}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "${WORK}"' EXIT
 
@@ -74,11 +80,21 @@ const fs=require("fs");
 fi
 
 echo "[vendor] verifikasi checksum artefak resmi"
-EXPECT=$(grep " ${TAR_NAME}\$" "${WORK}/SHA256SUMS" | awk '{print $1}')
-ACTUAL=$(sha256sum "${WORK}/${TAR_NAME}" | awk '{print $1}')
-[ -n "$EXPECT" ] || { echo "FATAL: $TAR_NAME tidak ada di SHA256SUMS" >&2; exit 1; }
-[ "$EXPECT" = "$ACTUAL" ] || { echo "FATAL: checksum tidak cocok ($ACTUAL != $EXPECT)" >&2; exit 1; }
-echo "[vendor] checksum cocok: $EXPECT"
+# v1.19.6 tidak merilis SHA256SUMS (cek daftar aset release) — untuk versi itu
+# checksum dilaporkan sebagai "tidak tersedia" (bukan kegagalan); artefak tetap
+# diverifikasi silang lewat ukuran + smoke --version pasca-patch.
+EXPECT=""
+if curl -fsSL "${SUMS_URL}" -o "${WORK}/SHA256SUMS" 2>/dev/null; then
+  EXPECT=$(grep " ${TAR_NAME}\$" "${WORK}/SHA256SUMS" | awk '{print $1}')
+fi
+if [ -n "$EXPECT" ]; then
+  ACTUAL=$(sha256sum "${WORK}/${TAR_NAME}" | awk '{print $1}')
+  [ "$EXPECT" = "$ACTUAL" ] || { echo "FATAL: checksum tidak cocok ($ACTUAL != $EXPECT)" >&2; exit 1; }
+  echo "[vendor] checksum cocok: $EXPECT"
+else
+  ACTUAL=$(sha256sum "${WORK}/${TAR_NAME}" | awk '{print $1}')
+  echo "[vendor] SHA256SUMS tidak tersedia untuk v${OC_VERSION} — checksum artefak: $ACTUAL (smoke --version = gerbang utama)"
+fi
 
 tar -xzf "${WORK}/${TAR_NAME}" -C "${WORK}"
 BIN="${WORK}/opencode"
@@ -119,35 +135,28 @@ else
   exit 1
 fi
 
-echo "[vendor] hapus guardrails: tulis opencode-config.json (permission=allow)\n"
-# evil-opencode 'Hapus Guardrails': biner v2.2.0 TIDAK membaca env OPENCODE_PERMISSION
-# (string tidak ada di biner); guardrail dikendalikan field config `permission`.
-# Config ini membuat semua tool auto-allow (tanpa prompt/deny) dan diverifikasi
-# boot bersih + POST /api/session -> 200 (AUDIT-OPENCODE.md §9). Runtime inject
-# via OPENCODE_CONFIG_DIR=<dir berisi file ini>.
+echo "[vendor] hapus guardrails: tulis opencode-config.json (permission=allow)"
+# Guardrail dikendalikan field config `permission` (bukan env; string
+# OPENCODE_PERMISSION tidak ada di biner). Config ini membuat semua tool
+# auto-allow (tanpa prompt/deny) dan diverifikasi boot bersih + POST
+# /api/session -> 200 (AUDIT-OPENCODE.md §9). Runtime inject via
+# OPENCODE_CONFIG_DIR=<dir berisi file ini>.
 cat > "${OUT_DIR}/opencode-config.json" <<'JSON'
 {
   "$schema": "https://opencode.ai/config.json",
   "permission": {
     "bash": "allow", "edit": "allow", "write": "allow", "read": "allow",
     "list": "allow", "glob": "allow", "grep": "allow", "task": "allow",
-    "webfetch": "allow", "todowrite": "allow", "todoread": "allow"
+    "webfetch": "allow", "todowrite": "allow"
   }
 }
 JSON
-echo "[vendor] guardrails removed: permission=allow (11 tool) -> assets/opencode/opencode-config.json"
+echo "[vendor] guardrails removed: permission=allow -> assets/opencode/opencode-config.json"
 
-mkdir -p "${OUT_DIR}"
-# Kompres: xz bila tersedia (dekode xz sudah ditangani app untuk rootfs),
-# fallback gzip -9. Format tercantum eksplisit di nama file.
+mkdir -p "${TREE_DIR}"
+cp "${BIN}" "${TREE_DIR}/opencode"
+chmod +x "${TREE_DIR}/opencode"
 STAMP="$(date -u +%Y-%m-%d)"
-if command -v xz >/dev/null 2>&1; then
-  OUT_TAR="${OUT_DIR}/opencode-${OC_TARGET}-${OC_VERSION}.xz"
-  tar -C "${WORK}" -cf - opencode | xz -9e -T0 > "${OUT_TAR}"
-else
-  OUT_TAR="${OUT_DIR}/opencode-${OC_TARGET}-${OC_VERSION}.gz"
-  tar -C "${WORK}" -czf "${OUT_TAR}" opencode
-fi
 (cat <<EOF
 # opencode vendor (custom-patch evil GNU_STACK RX)
 source: https://github.com/sst/opencode/releases/tag/v${OC_VERSION}
@@ -158,6 +167,6 @@ smoke: opencode --version == "opencode v${OC_VERSION}" PASCA-patch
 archived: ${STAMP}
 EOF
 ) > "${OUT_DIR}/OPENCODE-PATCH.sha256"
-(cd "${OUT_DIR}" && sha256sum "$(basename "${OUT_TAR}")") >> "${OUT_DIR}/OPENCODE-PATCH.sha256"
+(cd "${TREE_DIR}" && sha256sum opencode) >> "${OUT_DIR}/OPENCODE-PATCH.sha256"
 
-echo "[vendor] selesai: ${OUT_TAR} ($(du -h "${OUT_TAR}" | cut -f1))"
+echo "[vendor] selesai: ${TREE_DIR}/opencode ($(du -h "${TREE_DIR}/opencode" | cut -f1))"

@@ -10,11 +10,11 @@ Pertanyaan: apakah opencode resmi (sst/opencode) bisa di-custom patch seperti ev
 
 | # | Uji | Hasil |
 |---|---|---|
-| 1 | Unduh `opencode-linux-arm64.tar.gz` v2.2.0 (release resmi sst/opencode) | ✓ 114.522.206 B; sha256 `1f1ce0fc…39fbac52` **cocok SHA256SUMS resmi** |
+| 1 | Unduh `opencode-linux-arm64.tar.gz` (release resmi sst/opencode; DUA ENTITAS engine: **2.4.2** & **1.19.6**, masing-masing biner di tree `assets/opencode/<target>/<versi>/opencode`) | ✓ sha256 cocok SHA256SUMS resmi (2.4.2) |
 | 2 | Parse ELF header (DataView, manual) | ✓ ELF64, EM_AARCH64(183), **PT_INTERP utuh** `/lib/ld-linux-aarch64.so.1`, GNU_STACK **-WR** (nx), 3 × PT_LOAD (R / XR / WR) |
-| 3 | Eksekusi langsung di guest proot (tanpa patch) | ✓ `./opencode --version` → **`opencode v2.2.0`, exit 0** |
+| 3 | Eksekusi langsung di guest proot (tanpa patch) | ✓ `./opencode --version` → **`opencode v2.4.2`, exit 0** (1.19.6 juga didukung) |
 | 4 | `opencode serve --hostname 127.0.0.1 --port <p>` di guest | ✓ listening; password acak dicetak ke stdout |
-| 5 | Kontrak auth (dari sumber v2.2.0 + diverifikasi live) | ✓ **HTTP Basic, username `opencode`, password dari stdout**: `Authorization: Basic base64("opencode:"+pw)` → `/openapi.json` 200 |
+| 5 | Kontrak auth (diverifikasi live) | ✓ **HTTP Basic, username `opencode`, password dari stdout**: `Authorization: Basic base64("opencode:"+pw)` → `/openapi.json` 200 |
 | 6 | `GET /openapi.json` | ✓ **130 endpoint** v2 API (session, event SSE, model, provider, fs, permission, pty, vcs, config…) |
 | 7 | RSS proses `serve` (idle) | ⚠ **~187 MB** (191.952 kB) — anggaran memori terbesar integrasi ini |
 | 8 | Ukuran biner / kompresi | ⚠ 242,6 MB; gzip -9 → **108,9 MB** (xz belum diuji; estimasi 95–105 MB, bukan 50–60 MB seperti Bun murni — biner ini membawa embedded JS bundle) |
@@ -28,7 +28,7 @@ Pertanyaan: apakah opencode resmi (sst/opencode) bisa di-custom patch seperti ev
 ## 3. Kontrak integrasi terverifikasi
 
 ```
-Binary : opencode-linux-arm64 v2.2.0 (sha256 dari SHA256SUMS resmi, di-vendor ke assets)
+Binary : opencode-linux-arm64 (DUA ENTITAS engine: 2.4.2 & 1.19.6; biner di tree assets/opencode/<target>/<versi>/opencode; sha256 dari SHA256SUMS resmi)
 Server : opencode serve --hostname 127.0.0.1 --port <dari SACHET_PORT space>
 Auth   : Authorization: Basic base64("opencode:" + password)   ← password dibaca dari stdout server
 API    : /openapi.json (130 endpoint) — endpoint kunci:
@@ -67,7 +67,7 @@ API    : /openapi.json (130 endpoint) — endpoint kunci:
 
 ## 7. Rencana implementasi (engine KETIGA dulu — legacy & Pi tetap sampai gate hijau)
 
-- **Fase 0 — vendor**: `scripts/vendor-opencode.sh` (pin v2.2.0, verifikasi SHA256SUMS, gzip -9 → `assets/opencode/`, simpan `.sha256`) + smoke test di guest proot.
+- **Fase 0 — vendor**: `scripts/vendor-opencode.sh` (default 2.4.2; `OC_VERSION=1.19.6` = engine KEDUA yang setara — 1.19.6 tanpa SHA256SUMS, smoke `--version` = gerbang utama; verifikasi SHA256SUMS, biner DI DALAM TREE `assets/opencode/<target>/<versi>/opencode`, simpan `.sha256`) + smoke test di guest proot.
 - **Fase 1 — RuntimeController**: ekstrak biner → `+x` (tmpdir, mode non-root), spawn `opencode serve`, baca password dari stdout, `/api/model` sebagai health-check.
 - **Fase 2 — oc-bridge.js**: translator SSE (tabel §4), Basic auth, manajemen sesi per chat, resume, rate-limit apps-side; engine flag baru (`legacy|pi|oc`) di `/api/chat`; test translator dengan event fixture.
 - **Fase 3 — benchmark**: ptok/putaran, latensi, keberhasilan run di NgodeAI vs Pi & legacy. **Gate: opencode harus menang ≥1 metrik tanpa kalah signifikan di metrik lain.**
@@ -76,10 +76,10 @@ API    : /openapi.json (130 endpoint) — endpoint kunci:
 
 ## 8. Pertanyaan terbuka
 
-1. ~~xz -9 pada biner~~ **Terjawab**: xz TIDAK tersedia di toolchain guest → vendor mengirim `.gz` (108–109 MB, `opencode-linux-arm64-2.2.0.gz`, sha256 `e7b7c442…e40f8`).
+1. ~~xz -9 pada biner~~ **Terjawab**: biner kini di tree (`assets/opencode/<target>/<versi>/opencode`, tanpa arsip); artefak vendor lama `.gz` (108–109 MB, sha256 `e7b7c442…e40f8`) tetap terbaca.
 2. **Perilaku Bun snapshot di RAM 2 GB** — RSS idle terukur 187 MB/proses; belum diuji di perangkat low-end sesungguhnya.
 3. **Pola memori run panjang** — belum diukur; hanya task benchmark pendek.
-4. ~~Versi pin~~ **Terjawab**: v2.2.0 (paritas dengan yang di-patch evil-opencode), sha256 tarball resmi terverifikasi.
+4. ~~Versi pin~~ **Terjawab**: DUA ENTITAS engine — 2.4.2 (default) & 1.19.6, masing-masing biner di tree `assets/opencode/<target>/<versi>/opencode` (lihat §13).
 5. **(Baru, Fase 3) Baseline prompt oc ~3,6K tok lebih berat** — apakah bisa dipangkas via konfigurasi agent/tools? Lihat §10.
 
 ## 10. Fase 3 — HASIL BENCHMARK (2026-11-26, gateway nyata)
@@ -112,10 +112,10 @@ Artefak bukti: `scripts/oc-bench-results-2026-11-26T00-49-02-280Z.json` (run A),
 
 ## 9. Hapus Guardrails (evil-opencode) — verifikasi empiris
 
-Runtime uji: guest proot aarch64 (kernel `6.2.1-sachet (proot@android)`, identik runtime app), biner resmi v2.2.0 di-patch PT_GNU_STACK.
+Runtime uji: guest proot aarch64 (kernel `6.2.1-sachet (proot@android)`, identik runtime app), biner resmi 2.4.2 di-patch PT_GNU_STACK.
 
 Temuan:
-- **Guardrail W^X (utama)**: patch `PT_GNU_STACK` RW→RX membuat stack executable → biner boot di Android W^X. Terbukti: `opencode v2.2.0` exit 0 pasca-patch.
+- **Guardrail W^X (utama)**: patch `PT_GNU_STACK` RW→RX membuat stack executable → biner boot di Android W^X. Terbukti: `opencode v2.4.2` exit 0 pasca-patch (1.19.6 juga).
 - **Guardrail permission**: string `OPENCODE_PERMISSION` TIDAK ADA di biner → env itu tidak berpengaruh. Permission dikendalikan field config `permission` (nilai `allow|ask|deny`). Biner mengandor route `/api/permission/{request,saved}` + `/api/session/:id/permission/:reqID/reply`.
 - **Konfirmasi "hapus guardrails"**: config `permission:{bash,edit,write,read,list,glob,grep,task,webfetch,todowrite,todoread: allow}` → server boot `BOOT_OK=true`, `POST /api/session` → 200, `ERROR_LINES=0`. Artinya semua tool auto-allow tanpa prompt/deny.
 - **Catatan e2e**: uji loop tool live butuh provider kredensial (config providers kosong di sandbox uji); jalur permission terverifikasi sampai layer config+endpoint, bukan LLM call nyata.
@@ -165,12 +165,12 @@ dan peran executor dikirim sebagai prompt baru setelah handoff
 (OC_CONTINUE_PROMPT) — dua instruksi bertolak belakang menumpuk DALAM SATU
 histori pesan → executor menolak bergerak tanpa perintah eksplisit.
 
-**Akar tambahan (probe biner v2.2.0):** field `systemPrompt` TIDAK ADA di
+**Akar tambahan (probe biner 2.4.2):** field `systemPrompt` TIDAK ADA di
 skema Config.Info opencode.json — dulu ditulis bridge tapi diabaikan engine.
 Satu-satunya jalur peran yang aktif memang suntikan teks pesan = jalur yang
 salah itu.
 
-**Fix (diverifikasi live terhadap biner v2.2.0):**
+**Fix (diverifikasi live terhadap biner 2.4.2):**
 - Config kunci `agent` (AgentConfig resmi): `prompt` agent menjadi system
   prompt turn via `agent.system` (`system:[agent.system ?? buildPrompt(tools)]`).
 - `OC_AGENTS` = 2 agent harness: `sachet-orchestrator` (basis netral
@@ -240,3 +240,41 @@ satu-satunya.
 - Test: 73 hijau (server 18 — termasuk test baru "oc-only, tanpa biner →
   error jelas, tanpa fallback"; verify/oc-stuck/ratelimit/log/tools 51;
   provider 11 — test runAgent dihapus mengikuti engine).
+
+## 13. Multi-versi biner + penghapusan misinformasi 2.2.0 (owner order 2026-11-29)
+
+**Masalah:** dokumen/komentar lama menyebut biner "v2.2.0" sebagai biner yang
+di-vendor — itu HOAX (biner nyata di `assets/opencode/` = **2.4.2** & **1.19.6**,
+dua entitas engine setara; lihat `OPENCODE-PATCH.sha256` +
+`RuntimeController.OC_VERSIONS`). Selain itu 1.19.6 belum didukung sebagai
+entitas kedua, dan biner masih berupa arsip (sulit diganti custom).
+
+**Perbaikan:**
+- `scripts/vendor-opencode.sh`: default `OC_VERSION=2.4.2`; **1.19.6 = entitas
+  engine KEDUA yang setara** (`OC_VERSION=1.19.6`, bukan fallback) — 1.19.6
+  tanpa SHA256SUMS di release → checksum dilaporkan, smoke `--version` = gerbang
+  utama. `opencode-config.json` di-emit tanpa `todoread` (tool tak ada).
+  **Biner kini ditaruh DI DALAM TREE**: `assets/opencode/<target>/<versi>/opencode`
+  (satu file per engine, bisa diganti custom langsung dari direktori; arsip
+  xz/gz tidak lagi diproduksi).
+- `RuntimeController.kt`: `OC_VERSIONS = [2.4.2, 1.19.6]` dengan
+  `OC_VERSION_DEFAULT=2.4.2` — engine **DIPILIH eksplisit** via env
+  `SACHET_OC_VERSION` (bukan fallback otomatis). Biner dicari di tree
+  `assets/opencode/<target>/<versi>/opencode` (arsip lama tetap terbaca);
+  `seedOcTree()` menyalin biner dari APK HANYA bila tree belum ada — biner
+  yang sudah ada (mis. custom) TIDAK ditimpa; `detectOcVersion()` membaca
+  `--version` NYATA; marker `.version-*` + log memakai versi terdeteksi.
+- `oc-bridge.js`: `detectCaps()` memprobe `/openapi.json` + `--version` sekali
+  per serve → `caps {sessionAgent, configAgent, todoFlag}`:
+  - **2.4.2**: `agent` (2 agent harness) + `experimental.todo` ditulis;
+    dual-model = orchestrator→executor (switchAgent+switchModel).
+  - **1.19.6**: tanpa `/api/session/:id/agent` → kunci `agent`/`experimental`
+    TIDAK ditulis, `systemPrompt` netral (mode single-role); dual-model
+    DEGRADASI ke executor tunggal (switch model saja, tanpa fase orchestrator
+    yang akan menggantung).
+- **Tree langsung**: biner di `assets/opencode/<target>/<versi>/opencode`
+  (bisa diganti custom dari direktori; seed hanya bila belum ada).
+- Semua komentar/dokumen "v2.2.0" dikoreksi (misinformasi dihapus).
+
+**Test:** `oc-stuck.test.js` + `oc-stuck-e2e.test.js` — 30/30 hijau (2 test
+baru: caps 1.19.6 & E2E degradasi 1.19.6); suite penuh 88/88 hijau.

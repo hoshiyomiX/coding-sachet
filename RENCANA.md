@@ -1,4 +1,5 @@
 # RENCANA: Pindahkan dual-model handling (orchestrator + executor) ke harness OpenCode
+# + 1.19.6 sebagai ENTITAS engine kedua & biner di tree (owner order 2026-11-29)
 
 ## Konteks & diagnosa (selesai di fase plan)
 
@@ -10,12 +11,12 @@ jangan eksekusi" menempel permanen vs "kamu executor, eksekusi sekarang").
 Executor menolak bergerak tanpa perintah eksplisit; orchestrator-lama masih
 "memegang" peran di riwayat.
 
-**Akar tambahan (probe biner v2.2.0):** field `systemPrompt` di opencode.json
+**Akar tambahan (probe biner 2.4.2):** field `systemPrompt` di opencode.json
 TIDAK ADA di skema Config.Info — dulu ditulis bridge tapi diabaikan engine
 diam-diam. Peran hanya bisa lewat suntikan teks pesan = satu-satunya jalur
 yang salah itu.
 
-**Harness yang benar (diverifikasi live di biner v2.2.0):**
+**Harness yang benar (diverifikasi live di biner 2.4.2):**
 - Config kunci `agent` (AgentConfig resmi): `prompt` agent menjadi system
   prompt turn via `agent.system` (`system:[agent.system ?? buildPrompt(tools)]`).
 - API `POST /api/session` menerima `agent` saat create; `POST /api/session/:id/agent`
@@ -45,6 +46,19 @@ yang salah itu.
       basis+peran executor (bukan default OpenCode, tanpa DUAL-MODEL ROLE).
 - [x] 8. Test suite penuh: 86/86 hijau.
 - [x] 9. Update MEMORI.md + AUDIT-OPENCODE.md §risiko.
+- [x] 10. (owner order 2026-11-29) Koreksi misinformasi "v2.2.0" → biner nyata
+      = 2.4.2 (vendor default 2.4.2; 1.19.6 = ENTITAS ENGINE KEDUA yang
+      setara, bukan fallback; biner DI DALAM TREE
+      assets/opencode/<target>/<versi>/opencode — bisa diganti custom):
+      RuntimeController (OC_VERSIONS + pilihan via SACHET_OC_VERSION +
+      seedOcTree dari tree), vendor script (default 2.4.2, biner DI DALAM
+      TREE assets/opencode/<target>/<versi>/opencode, SHA256SUMS opsional
+      utk 1.19.6), oc-bridge (detectCaps /openapi.json + --version →
+      agent/experimental.todo/systemPrompt kondisional; dual-model
+      degradasi ke executor tunggal pada 1.19.6),
+      MEMORI/AUDIT/RENCANA/audit-*.js/verify-translate.js diperbarui.
+- [x] 11. Test: oc-stuck.test.js (caps 1.19.6) + oc-stuck-e2e.test.js
+      (E2E degradasi 1.19.6) — node --test test/ = 88/88 hijau.
 
 ## Definisi selesai
 
@@ -52,6 +66,7 @@ yang salah itu.
   bukan di teks pesan — tidak ada lagi instruksi ganda dalam satu histori.
 - Prompt per-turn bebas klaim peran; handoff = switchAgent+switchModel di
   server (deterministik), re-prompt hanya "[lanjutan] Lanjutkan…" wire-only.
-- Live engine v2.2.0: agent terdaftar, session+agent diterima, switchAgent
-  204, system prompt terverifikasi memuat peran executor.
-- node --test test/ → 86/86 hijau.
+- Live engine 2.4.2: agent terdaftar, session+agent diterima, switchAgent
+  204, system prompt terverifikasi memuat peran executor. 1.19.6 (fallback):
+  degradasi ke executor tunggal + systemPrompt netral (tanpa /agent).
+- node --test test/ → 88/88 hijau (2.4.2 + 1.19.6).
