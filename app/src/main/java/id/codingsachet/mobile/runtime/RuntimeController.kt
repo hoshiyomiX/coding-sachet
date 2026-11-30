@@ -221,7 +221,7 @@ class RuntimeController(
 
     /** Rewrite the JS files when the app was updated. Heals missing files
      *  even when the version matches (a file deleted or never written). */
-    private fun ensureServerFilesCurrent() {
+    private suspend fun ensureServerFilesCurrent() {
         val missing = SERVER_FILES.filterNot { File(paths.serverDir, it).exists() }
         if (prefs.serverFilesVersion != BuildConfig.VERSION_CODE || missing.isNotEmpty()) {
             if (missing.isNotEmpty()) logLine("File server hilang, menulis ulang: ${missing.joinToString()}")
@@ -348,7 +348,7 @@ class RuntimeController(
         logLine("Engine OpenCode siap: $OC_GUEST_BIN (engine $ver, guardrails removed, $target, versi terdeteksi ${det ?: "?"})")
     }
 
-    private fun ensureOpencode() {
+    private suspend fun ensureOpencode() {
         if (opencodeTarget() == null) return
         val ver = ocVersion()
         val bin = paths.host(OC_GUEST_BIN)
