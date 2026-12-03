@@ -36,7 +36,7 @@ test('engine readiness rejects HTML and capabilities discover /doc with sessionI
   let healthy = true;
   const server = require('node:http').createServer((req, res) => {
     if (req.url === '/doc') return res.end(JSON.stringify({ paths: {
-      '/api/session/{sessionID}/agent': {},
+      '/api/session/{sessionID}/agent': { post: {} },
       '/api/session/{sessionID}/prompt': { post: { requestBody: { content: {
         'application/json': { schema: { properties: { prompt: { type: 'object' } } } },
       } } } },
@@ -56,6 +56,39 @@ test('engine readiness rejects HTML and capabilities discover /doc with sessionI
     assert.equal(caps.todoFlag, undefined);
     assert.notDeepEqual(_internals.engineStorageEnv('1.19.6'), _internals.engineStorageEnv('2.4.2'));
   } finally { await new Promise((r) => server.close(r)); }
+});
+
+test('capability discovery resolves refs and allOf, requires POST agent, and handles cycles', async () => {
+  const spec = { paths: {
+    '/api/session/{sessionID}/agent': { get: {} },
+    '/api/session/{sessionID}/prompt': { post: { requestBody: { content: {
+      'application/json': { schema: { $ref: '#/components/schemas/Prompt' } },
+    } } } },
+  }, components: { schemas: {
+    Prompt: { allOf: [
+      { $ref: '#/components/schemas/Envelope' },
+      { properties: { resume: { $ref: '#/components/schemas/Resume' } } },
+    ] },
+    Envelope: { properties: { prompt: { type: 'object' } } },
+    Resume: { type: 'boolean' },
+  } } };
+  const server = require('node:http').createServer((req, res) => res.end(JSON.stringify(spec)));
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const port = server.address().port;
+    for (const version of ['2.4.2', '1.19.6']) {
+      const caps = await _internals.detectCaps(port, 'password', version);
+      assert.equal(caps.sessionAgent, false);
+      assert.equal(caps.promptEnvelope, true);
+      assert.equal(caps.promptResume, true);
+    }
+    spec.paths['/api/session/{sessionID}/agent'].post = {};
+    spec.components.schemas.Resume = { $ref: '#/components/schemas/Resume' };
+    const caps = await _internals.detectCaps(port, 'password', '1.19.6');
+    assert.equal(caps.sessionAgent, true);
+    assert.equal(caps.promptEnvelope, true);
+    assert.equal(caps.promptResume, false);
+  } finally { await new Promise((resolve) => server.close(resolve)); }
 });
 
 describe('T-ML71 silence budget', () => {

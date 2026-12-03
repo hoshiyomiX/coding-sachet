@@ -73,7 +73,6 @@ class RuntimeController(
         val OC_VERSION = OC_VERSION_DEFAULT
         val OC_GUEST_DIR = "/opt/sachet/opencode"
         val OC_GUEST_BIN = "/opt/sachet/opencode/bin/opencode"
-        val OC_CONFIG_GUEST_DIR = "/opt/sachet/opencode/config"
         // EVERY file the server requires at boot must be listed here: the
         // updater only copies these into the rootfs. T-ML11 incident: net.js
         // shipped inside the APK but was missing from this list, so the
@@ -263,7 +262,9 @@ class RuntimeController(
      *  dipilih eksplisit, bukan fallback otomatis. */
     private fun ocVersion(): String {
         val v = System.getenv("SACHET_OC_VERSION")?.trim()
-        return if (v != null && OC_VERSIONS.contains(v)) v else OC_VERSION_DEFAULT
+        if (v.isNullOrEmpty()) return OC_VERSION_DEFAULT
+        check(OC_VERSIONS.contains(v)) { "Versi OpenCode tidak didukung: $v" }
+        return v
     }
 
     /** Target opencode untuk ABI build ini, atau null bila tidak tersedia
@@ -338,7 +339,7 @@ class RuntimeController(
         }.getOrElse { throw IllegalStateException("Gagal mengekstrak OpenCode $ver: ${it.message}", it) }
     }
 
-    /** Extract the vendored opencode binary + guardrails-removed config into
+    /** Extract the vendored opencode binary into
      *  the guest rootfs (engine KEDUA — 2.4.2 & 1.19.6 setara, dipilih via
      *  SACHET_OC_VERSION). Idempotent; no-op pada ABI tak didukung.
      *  Biner yang sudah ada di tree TIDAK ditimpa (bisa diganti custom). */
@@ -353,29 +354,25 @@ class RuntimeController(
         validateEngineBinary(bin, target)
         bin.setExecutable(true, false)
         step("Memasang engine OpenCode", null)
-        // Config 'Hapus Guardrails' (permission=allow) — lihat AUDIT-OPENCODE.md §9.
-        val cfgDir = paths.host(OC_CONFIG_GUEST_DIR)
-        cfgDir.mkdirs()
-        val cfgText = app.assets.open("opencode/opencode-config.json").bufferedReader().readText()
-        File(cfgDir, "opencode.json").writeText(cfgText)
         val det = detectOcVersion(bin)
         check(det == ver) { "Versi OpenCode tidak sesuai: diminta $ver, terdeteksi ${det ?: "tidak bisa dijalankan"}" }
         writeOcMarker()
-        logLine("Engine OpenCode siap: $OC_GUEST_BIN (engine $ver, guardrails removed, $target, versi terdeteksi ${det ?: "?"})")
+        logLine("Engine OpenCode siap: $OC_GUEST_BIN (engine $ver, $target, versi terdeteksi $det)")
     }
 
     private suspend fun ensureOpencode() {
         val target = opencodeTarget() ?: error("ABI ini tidak mendukung engine chat OpenCode")
         val ver = ocVersion()
         val bin = paths.host(OC_GUEST_BIN)
-        val cfg = paths.host("$OC_CONFIG_GUEST_DIR/opencode.json")
         // Marker membawa versi yang dipilih; ganti pilihan (SACHET_OC_VERSION)
         // atau ganti biner custom → marker tidak cocok → seed ulang (biner
         // yang sudah ada TIDAK ditimpa).
         val marker = paths.host("$OC_GUEST_DIR/.version-${BuildConfig.VERSION_CODE}")
         val markerOk = marker.isFile && marker.readText().trim() == "oc-$ver"
-        if (bin.isFile && cfg.isFile && markerOk) {
+        if (bin.isFile && markerOk) {
             validateEngineBinary(bin, target)
+            val detected = detectOcVersion(bin)
+            check(detected == ver) { "Versi OpenCode tidak sesuai: diminta $ver, terdeteksi ${detected ?: "tidak bisa dijalankan"}" }
             return
         }
         installOpencode()
@@ -526,6 +523,7 @@ class RuntimeController(
                     put("SACHET_PORT", prefs.serverPort.toString())
                     // T-ML45: pilihan engine agent untuk /api/chat.
                     put("SACHET_ENGINE", "oc")
+                    put("SACHET_OC_VERSION", ocVersion())
                     if (rootMode) put("SACHET_EXTRA_ROOTS", "/,/device")
                 },
             )

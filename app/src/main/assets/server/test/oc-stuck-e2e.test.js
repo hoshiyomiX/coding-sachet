@@ -36,10 +36,9 @@ function mockServe(handlers, { schema, waitUnavailable = false, onWait, onSwitch
       const url = req.url;
       if (url === '/api/session/active') { res.writeHead(200); res.end('{"data":{}}'); return; }
       if (url === '/openapi.json') {
-        // Default (2.4.2): endpoint /agent ADA → caps penuh. Test yang
-        // mensimulasikan 1.19.6 mengganti listener ini (lihat test I).
+        // Default mock advertises POST /agent. Capability does not depend on version.
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify(schema || { openapi: '3.0.0', info: { version: '2.4.2' }, paths: { '/api/session/{id}/agent': {} } }));
+        res.end(JSON.stringify(schema || { openapi: '3.0.0', info: { version: '2.4.2' }, paths: { '/api/session/{id}/agent': { post: {} } } }));
         return;
       }
       if (url === '/api/config') {
@@ -140,6 +139,25 @@ async function runChat(port, { messages, executor, agent, version, exercise } = 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 describe('T-ML71 E2E flow', () => {
+  test('unsupported and mismatched engine versions are rejected before sending a prompt', async () => {
+    let prompts = 0;
+    const { srv, port } = await mockServe((body, st, res) => { prompts++; res.end(); });
+    const previous = process.env.SACHET_OC_VERSION;
+    try {
+      delete process.env.SACHET_OC_VERSION;
+      const unsupported = await runChat(port, { version: '2.2.0' });
+      assert.ok(unsupported.events.some((e) => e.type === 'error' && /tidak didukung: 2\.2\.0/.test(e.message)));
+      process.env.SACHET_OC_VERSION = '2.4.2';
+      const mismatched = await runChat(port, { version: '1.19.6' });
+      assert.ok(mismatched.events.some((e) => e.type === 'error' && /diminta 2\.4\.2, terdeteksi 1\.19\.6/.test(e.message)));
+      assert.equal(prompts, 0);
+    } finally {
+      if (previous === undefined) delete process.env.SACHET_OC_VERSION;
+      else process.env.SACHET_OC_VERSION = previous;
+      srv.close();
+    }
+  });
+
   test('stock configuration does not restart or inject agents after capability detection', async () => {
     const { srv, port, emit } = await mockServe((body, st, res) => {
       res.writeHead(200); res.end();
@@ -181,7 +199,7 @@ describe('T-ML71 E2E flow', () => {
         assert.equal(st.waits || 0, 0);
         emit({ type: 'session.step.ended', data: { sessionID: st.sid, assistantMessageID: 'final', text: 'done', finish: 'stop' } });
       }, 100);
-    }, { schema: { paths: { '/api/session/{id}/agent': {}, '/api/session/{id}/wait': {} } } });
+    }, { schema: { paths: { '/api/session/{id}/agent': { post: {} }, '/api/session/{id}/wait': {} } } });
     try {
       const { added } = await runChat(port);
       assert.equal(state.waits, 1);
@@ -334,7 +352,7 @@ describe('T-ML71 E2E flow', () => {
       }, 100);
     }, { waitUnavailable: true, schema: { paths: {
       '/api/session/active': {},
-      '/api/session/{sessionID}/agent': {},
+      '/api/session/{sessionID}/agent': { post: {} },
       '/api/session/{sessionID}/wait': {},
       '/api/session/{sessionID}/prompt': { post: { requestBody: { content: {
         'application/json': { schema: { properties: { prompt: { type: 'object' } } } },
@@ -749,10 +767,8 @@ describe('T-ML71 E2E flow', () => {
     } finally { srv.close(); }
   });
 
-  // (owner order 2026-11-29) Fallback biner 1.19.6: /openapi.json TANPA
-  // endpoint /agent → bridge TIDAK memakai agent harness; dual-model
-  // degradasi ke executor tunggal (switch model saja, tanpa fase orchestrator
-  // yang akan menunggu instruksi selamanya).
+  // A mock without POST /agent must reject dual-model requests, regardless
+  // of its version. There is no automatic engine or workflow fallback.
   test('I: engine without agent selection reports unsupported dual-model before prompting', async () => {
     const seenPrompts = [];
     const { srv, emit, state, port } = await mockServe((body, st, res) => {
@@ -766,7 +782,7 @@ describe('T-ML71 E2E flow', () => {
         emit({ type: 'session.execution.succeeded', data: { sessionID: sid } });
       })();
     });
-    // 1.19.6: openapi tanpa /agent → caps.sessionAgent=false.
+    // This mock deliberately omits /agent; it is not a claim about all 1.19.6 builds.
     const listeners = srv.listeners('request').slice();
     srv.removeAllListeners('request');
     srv.on('request', (req, res) => {
@@ -779,7 +795,7 @@ describe('T-ML71 E2E flow', () => {
     });
     const { events } = await runChat(port, { executor: 'm-exec', version: '1.19.6' });
     srv.close();
-    assert.strictEqual(state.agents || 0, 0, 'endpoint /agent TIDAK dipanggil pada 1.19.6');
+    assert.strictEqual(state.agents || 0, 0, 'unadvertised endpoint /agent must not be called');
     assert.strictEqual(state.models || 0, 0);
     assert.strictEqual(seenPrompts.length, 0);
     assert.ok(events.some((e) => e.type === 'error' && /tidak didukung/.test(e.message)));

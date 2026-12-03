@@ -1,5 +1,12 @@
 # AUDIT: opencode resmi sebagai engine (pengganti evil-opencode)
 
+> Arsip investigasi historis. Untuk implementasi aktif, lihat
+> [validasi release engine](docs/engine-release-validation.md) dan
+> `scripts/opencode-releases.json`. Catatan di bawah tentang patch GNU_STACK,
+> binary yang dipindah antarversi, konfigurasi permission global, fallback
+> 1.19.6, dan custom agent tidak menggambarkan runtime saat ini. Metadata patch
+> dan konfigurasi permission lama sudah dihapus dari aset APK.
+
 Tanggal: 2026-11-25 • Auditor: pi (session guest proot = lingkungan runtime app)
 Pertanyaan: apakah opencode resmi (sst/opencode) bisa di-custom patch seperti evil-opencode?
 **Jawaban: BISA — dan di platform ini TIDAK PERLU di-patch sama sekali.** Seluruh klaim di bawah diverifikasi empiris di guest proot aarch64 identik dengan runtime app (kernel `6.2.1-sachet (proot@android)`).

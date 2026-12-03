@@ -9,15 +9,16 @@
 // ChatScreen/ChatEngine TIDAK berubah sama sekali (kontrak SSE tetap sama).
 //
 // Kontrak API (diverifikasi live; lihat AUDIT-OPENCODE.md). 2.4.2 & 1.19.6
-// adalah dua engine setara; 1.19.6 tidak punya endpoint /agent & kunci config
-// `agent` → detectCaps menurunkan kapabilitas (dual-model degradasi):
+// adalah dua engine setara; capability diprobe dari API masing-masing,
+// bukan diasumsikan dari nomor versi:
 //   auth      : HTTP Basic base64("opencode:" + OPENCODE_SERVER_PASSWORD)
 //   boot      : spawn `opencode serve --hostname 127.0.0.1 --port <p>`;
 //               health = GET /api/config → 200
 //   sesi      : POST /api/session {title, model:{providerID,id}} → {data:{id}}
-//   prompt    : POST /api/session/:id/prompt {text}
+//   prompt    : POST /api/session/:id/prompt {text} atau {prompt:{text}}
+//               + resume:true bila didukung schema
 //   model     : POST /api/session/:id/model {model:{providerID,id}} → 204 (switch)
-//   agent     : POST /api/session/:id/agent {agent} → 204 (2.4.2 saja)
+//   agent     : POST /api/session/:id/agent {agent} → 204 bila tersedia
 //   interrupt : POST /api/session/:id/interrupt
 //   event     : GET /api/event  (SSE global; data:{id,type,created,data,...})
 //
@@ -138,7 +139,11 @@ async function probeVersion(signal) {
       clearTimeout(timer);
       if (signal) signal.removeEventListener('abort', abort);
       const match = /(?:opencode\s+v?)?(\d+\.\d+\.\d+)/.exec(output);
-      if (code === 0 && match) resolve(match[1]);
+      if (code === 0 && match && OC_KNOWN_VERSIONS.includes(match[1])) {
+        const requested = process.env.SACHET_OC_VERSION?.trim();
+        if (requested && requested !== match[1]) reject(new Error(`Versi OpenCode tidak sesuai: diminta ${requested}, terdeteksi ${match[1]}`));
+        else resolve(match[1]);
+      } else if (code === 0 && match) reject(new Error(`Versi OpenCode tidak didukung: ${match[1]}`));
       else reject(new Error(`OpenCode tidak bisa berjalan (exit ${code})`));
     });
   });
@@ -432,8 +437,25 @@ async function killServe() {
   log.dbg('oc', `serve ${a.keyhash} dihentikan (${Date.now() - t0}ms)`);
 }
 
-/** Deteksi kemampuan engine dari /openapi.json (sekali per serve).
- *  Agent selection requires a discovered endpoint, never a version guess. */
+/** Resolve local OpenAPI schema references and allOf without following cycles. */
+function resolveSchema(schema, spec, seen = new Set()) {
+  if (!schema || typeof schema !== 'object' || seen.has(schema)) return {};
+  const visited = new Set(seen).add(schema);
+  let resolved = {};
+  const merge = (part) => {
+    resolved = { ...resolved, ...part, properties: { ...resolved.properties, ...part.properties } };
+  };
+  if (typeof schema.$ref === 'string' && schema.$ref.startsWith('#/')) {
+    const target = schema.$ref.slice(2).split('/').reduce((value, key) =>
+      value?.[key.replace(/~1/g, '/').replace(/~0/g, '~')], spec);
+    merge(resolveSchema(target, spec, visited));
+  }
+  for (const part of schema.allOf || []) merge(resolveSchema(part, spec, visited));
+  merge(schema);
+  return resolved;
+}
+
+/** Deteksi kemampuan engine sekali per serve; agent selection requires POST. */
 async function detectCaps(port, password, version, signal) {
   const legacy = /^1\.19\./.test(version || '');
   const caps = { sessionAgent: false, promptEnvelope: legacy };
@@ -446,11 +468,12 @@ async function detectCaps(port, password, version, signal) {
   }
   if (!spec || !spec.paths) return caps;
   const paths = (spec && spec.paths) || {};
-  caps.sessionAgent = Object.keys(paths).some((p) => /^\/api\/session\/\{[^}]+\}\/agent$/.test(p));
+  caps.sessionAgent = Object.keys(paths).some((p) => /^\/api\/session\/\{[^}]+\}\/agent$/.test(p) && !!paths[p].post);
   const promptPath = Object.keys(paths).find((p) => /^\/api\/session\/\{[^}]+\}\/prompt$/.test(p));
   const promptSchema = paths[promptPath]?.post?.requestBody?.content?.['application/json']?.schema;
-  if (promptSchema?.properties) caps.promptEnvelope = !!promptSchema.properties.prompt;
-  caps.promptResume = promptSchema?.properties?.resume?.type === 'boolean';
+  const properties = resolveSchema(promptSchema, spec).properties || {};
+  if (Object.keys(properties).length) caps.promptEnvelope = !!properties.prompt;
+  caps.promptResume = resolveSchema(properties.resume, spec).type === 'boolean';
   caps.waitPath = Object.keys(paths).find((p) => /^\/api\/(?:experimental\/)?session\/\{[^}]+\}\/wait$/.test(p)) || null;
   caps.activePath = paths['/api/session/active'] ? '/api/session/active' : null;
   return caps;
@@ -536,7 +559,7 @@ async function ensureServe({ apiKey, providerId, providerBaseUrl, model, executo
  *  state: { msgs:Map messageID→akumulator, emitted:Set, dualExecutor,
  *           added, emit }
  *
- *  OpenCode (2.4.2 = biner yang di-vendor; 1.19.6 = fallback) emits event
+ *  OpenCode (kedua engine yang didukung) emits event
  *  SSE dengan tipe:
  *    session.reasoning.started/delta/ended  — rantai reasoning
  *    session.text.started/delta/ended        — teks jawaban

@@ -8,6 +8,9 @@ Binary tidak dipatch oleh script vendor. Arsip APK memakai ekstensi `.tgz`
 agar merger aset Android tidak membuka wrapper `.gz` dan mengubah nama file.
 Gradle menolak aset hilang. CI memeriksa arsip, manifest, ukuran, SHA256 dan
 machine ELF langsung dari APK release/debug dengan `verify-engine-apk.py`.
+Validator juga menolak aset tambahan/duplikat, termasuk arsip versi lama dan
+metadata patch. `OPENCODE-PATCH.sha256` dan konfigurasi blanket permission lama
+tidak lagi disertakan dalam APK; sumber pin aktif hanya `opencode-releases.json`.
 Pin 1.19.6 disalin dari metadata aset GitHub rilis yang dipilih; binary fork
 tersebut belum diunduh atau diuji lokal pada perubahan source ini.
 
@@ -25,6 +28,8 @@ dan menguji versi di guest. Aset terkompresi dibaca dengan `AssetManager.open()`
 `/health` membedakan server hidup dengan `chatReady`; kesiapan engine
 mensyaratkan executable, versi dan boot API yang mengembalikan JSON.
 HTML fallback halaman web tidak dianggap bukti API sehat.
+Bridge menolak versi selain 2.4.2/1.19.6 dan versi yang berbeda dari pilihan
+runtime. Jalur marker instalasi yang sudah cocok tetap memeriksa versi binary.
 
 Database/cache engine dipisahkan per versi. Pergantian versi membangun ulang
 sesi dari seluruh transcript app, termasuk reasoning dan hasil tool. Payload
@@ -46,6 +51,14 @@ perilaku binary asli tetap dilakukan di CI, tanpa menjalankan fork lokal.
 Bridge memakai hasil deteksi API untuk fork maupun upstream. Pemilihan agent
 memerlukan endpoint `/api/session/{id}/agent` yang terdeteksi; nomor versi
 tidak cukup untuk menganggap fitur ini tersedia.
+Deteksi agent mensyaratkan metode POST. Schema prompt diselesaikan melalui
+referensi lokal `$ref` dan komposisi `allOf`, dengan perlindungan siklus.
+
+Validasi perbaikan audit: 109/109 tes server lulus. Packaging sintetis pada
+ARM64/x64 lulus serta menolak bundel rusak, arsip 2.2.0, metadata patch dan
+konfigurasi permission lama. Pemeriksaan sintaks JavaScript dan diff lulus.
+Percobaan `:app:testDebugUnitTest --offline` masih terhalang lokasi Android SDK.
+Binary fork tidak diperiksa atau dijalankan lokal pada validasi ini.
 Watchdog membedakan event global, aktivitas sesi, dan progres generasi.
 SSE mendukung CRLF/LF, JSON multiline, dan frame terpotong antar-chunk;
 pesan fallback menyimpan snapshot teks, reasoning, dan hasil tool tanpa replay

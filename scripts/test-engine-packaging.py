@@ -60,4 +60,11 @@ with tempfile.TemporaryDirectory(prefix="sachet-packaging-") as tmp:
                 out.writestr(name, content)
         result = subprocess.run(["python3", str(scripts / "verify-engine-apk.py"), str(broken), target], capture_output=True)
         assert result.returncode != 0, "Corrupted bundle must be rejected"
-print("Synthetic packaging passed: archive + raw release, both ABIs, corrupted APK rejected")
+        for extra in (f"opencode-{target}-2.2.0.gz", "OPENCODE-PATCH.sha256", "opencode-config.json"):
+            unexpected = root / f"unexpected-{abi}.apk"
+            shutil.copyfile(apk, unexpected)
+            with zipfile.ZipFile(unexpected, "a") as out:
+                out.writestr("assets/opencode/" + extra, b"stale fixture")
+            result = subprocess.run(["python3", str(scripts / "verify-engine-apk.py"), str(unexpected), target], capture_output=True)
+            assert result.returncode != 0, f"Unexpected asset must be rejected: {extra}"
+print("Synthetic packaging passed: both ABIs, corrupted bundles and stale assets rejected")

@@ -11,6 +11,13 @@ import zipfile
 apk, target = sys.argv[1:]
 pins = json.load(open(__file__.replace("verify-engine-apk.py", "opencode-releases.json")))
 with zipfile.ZipFile(apk) as package:
+    expected = {f"assets/opencode/{name}" for version in pins for name in
+                (f"manifest-{target}-{version}.json", f"opencode-{target}-{version}.tgz")}
+    actual = [name for name in package.namelist()
+              if name.startswith("assets/opencode/") and not name.endswith("/") and
+              name != "assets/opencode/.gitignore"]
+    assert len(actual) == len(set(actual)), "Duplicate OpenCode assets"
+    assert set(actual) == expected, f"Unexpected or missing OpenCode assets: {set(actual) ^ expected}"
     for version, targets in pins.items():
         manifest = json.loads(package.read(f"assets/opencode/manifest-{target}-{version}.json"))
         assert (manifest["target"], manifest["version"]) == (target, version)
