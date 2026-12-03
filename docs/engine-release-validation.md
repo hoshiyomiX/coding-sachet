@@ -76,6 +76,16 @@ rendering Compose, maupun APK final.
 
 ## Workflow stock OpenCode
 
+Koreksi dari Release run `47144933231`: smoke 2.4.2 lulus, tetapi 1.19.6
+menolak konfigurasi sampling sebelum request provider dengan error
+`http.body cannot overlay protocol-owned field(s): temperature, top_p, max_tokens`.
+Bridge kini menolak sampling nonkosong pada 1.19.6 secara eksplisit sebelum spawn
+serve/prompt, tanpa menghapus konfigurasi tersimpan atau mencoba ulang dengan opsi
+berbeda. Engine tersebut memakai default native saat opsi kosong. Smoke tetap
+memverifikasi tool bash dan jawaban kedua engine; 2.4.2 memverifikasi tiga opsi
+pada request provider, sementara 1.19.6 memverifikasi penolakan sebelum request
+provider lalu menjalankan smoke default.
+
 Preset Coding/Brainstorming/Menulis/Analisis memakai sampling bawaan model.
 Preset non-Coding hanya menambahkan instruksi tugas, tanpa mengatur tool/izin
 atau agent. Editor menawarkan `temperature`, `top_p`, dan `max_tokens`; server
@@ -85,8 +95,8 @@ Perubahan draf ditandai; konfigurasi tersimpan dan model Plan/Build ditampilkan.
 Reset konfigurasi tidak mengubah model. Reset model terpisah memakai model chat.
 JSON lama tetap disimpan dan ditampilkan untuk diperbarui secara eksplisit;
 chat ditolak dengan pesan Pengaturan bila JSON tidak valid/tidak didukung.
-Smoke CI kedua versi juga memeriksa tiga opsi pada setiap request provider.
-Pemeriksaan ini belum dijalankan pada binary asli untuk perubahan preset ini.
+Smoke CI memeriksa tiga opsi pada request provider 2.4.2; 1.19.6 memeriksa
+penolakan opsi dan eksekusi default. Hasil run perbaikan masih perlu dikonfirmasi.
 Validasi lokal preset: suite server 111/111 lulus, ditambah satu regresi proxy
 untuk konfigurasi opsi kedua versi engine lulus. Syntax JavaScript dan diff
 bersih. Tes Kotlin ditambahkan untuk preset, validasi, builder preview/request,

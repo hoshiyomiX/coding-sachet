@@ -301,6 +301,16 @@ function sanitizeModelSettings(options) {
   return out;
 }
 
+// CI proved that 1.19.6 rejects these fields as protocol-owned http.body
+// overlays. Do not drop user options or retry with different semantics.
+function validateEngineModelSettings(version, options) {
+  const settings = sanitizeModelSettings(options);
+  if (version === '1.19.6' && Object.keys(settings).length) {
+    throw new Error('OpenCode 1.19.6: opsi temperature, top_p, max_tokens belum didukung melalui konfigurasi model; kosongkan opsi sampling di Pengaturan atau pilih engine 2.4.2');
+  }
+  return settings;
+}
+
 // ---------------------------------------------------------------- serve child
 
 let active = null; // { key, keyhash, dir, proc, port, password, exiting }
@@ -496,6 +506,7 @@ async function ensureServe({ apiKey, providerId, providerBaseUrl, model, executo
   await killServe();
 
   const version = await probeVersion(signal);
+  validateEngineModelSettings(version, options);
   const legacy = /^1\.19\./.test(version);
   writeOpencodeConfig(dir, { provider, model, apiKey, executor, options });
   const port = await freePort();
@@ -1275,5 +1286,5 @@ module.exports = {
   ocBundleAvailable,
   parseDualConfig,
   killServe,
-  _internals: { canonicalMsg, hashPrefix, promptFor, writeOpencodeConfig, sanitizeModelSettings, isRetryableError, translate, newAcc, isTerminalEvent, terminalError, isBusyRejection, interruptSession, SILENCE_MS, TOOL_SILENCE_MS, FIRST_EVENT_MS, silenceBudget, openEventStream, detectCaps, engineResponds, engineStorageEnv, OC_KNOWN_VERSIONS },
+  _internals: { canonicalMsg, hashPrefix, promptFor, writeOpencodeConfig, sanitizeModelSettings, validateEngineModelSettings, isRetryableError, translate, newAcc, isTerminalEvent, terminalError, isBusyRejection, interruptSession, SILENCE_MS, TOOL_SILENCE_MS, FIRST_EVENT_MS, silenceBudget, openEventStream, detectCaps, engineResponds, engineStorageEnv, OC_KNOWN_VERSIONS },
 };

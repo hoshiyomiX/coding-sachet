@@ -139,8 +139,10 @@ async function runChat(port, { messages, executor, agent, version, exercise } = 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 describe('T-ML71 E2E flow', () => {
-  test('both engine versions receive supported options for Plan and Build models', async () => {
+  test('upstream receives sampling for both models; fork rejects it before prompts and supports defaults', async () => {
+    let prompts = 0;
     const { srv, port, emit } = await mockServe((body, st, res) => {
+      prompts++;
       res.writeHead(200); res.end();
       setTimeout(() => emit({ type: 'session.execution.succeeded', data: { sessionID: st.requestSid } }), 30);
     });
@@ -148,9 +150,15 @@ describe('T-ML71 E2E flow', () => {
       for (const version of ['2.4.2', '1.19.6']) {
         await runChat(port, { version, exercise: async ({ run, dir }) => {
           const options = { temperature: 0.7, top_p: 0.85, max_tokens: 2048 };
-          await run({ agent: 'plan', executor: 'build-model', options });
+          if (version === '1.19.6') {
+            const before = prompts;
+            await assert.rejects(run({ agent: 'plan', executor: 'build-model', options }), /1\.19\.6: opsi .*belum didukung/);
+            assert.equal(prompts, before);
+          }
+          await run({ agent: 'plan', executor: 'build-model', options: version === '1.19.6' ? {} : options });
           const boots = fs.readFileSync(path.join(dir, 'boots.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
-          for (const model of Object.values(boots[0].provider.sachet.models)) assert.deepEqual(model.options, options);
+          for (const model of Object.values(boots[0].provider.sachet.models))
+            assert.deepEqual(model.options, version === '1.19.6' ? undefined : options);
         } });
       }
     } finally { srv.close(); }

@@ -204,6 +204,16 @@ describe('T-ML71 fase macet tanpa terminal', () => {
 });
 
 describe('stock OpenCode configuration', () => {
+  test('fork rejects sampling overlays explicitly while upstream preserves them', () => {
+    const validate = _internals.validateEngineModelSettings;
+    for (const key of ['temperature', 'top_p', 'max_tokens']) {
+      const options = { [key]: key === 'max_tokens' ? 2048 : 0.7 };
+      assert.throws(() => validate('1.19.6', options), /1\.19\.6: opsi .*belum didukung/);
+      assert.deepEqual(validate('2.4.2', options), options);
+    }
+    assert.deepEqual(validate('1.19.6', {}), {});
+    assert.deepEqual(validate('1.19.6', undefined), {});
+  });
   test('model options reject unsupported fields and invalid types without coercion', () => {
     const validate = _internals.sanitizeModelSettings;
     const valid = { temperature: 0.7, top_p: 0.85, max_tokens: 2048 };

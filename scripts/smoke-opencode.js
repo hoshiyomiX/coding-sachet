@@ -24,18 +24,30 @@ const { runOcChat, killServe, engineHealth } = require('../app/src/main/assets/s
   try {
     const health = await engineHealth();
     assert.equal(health.ready, true, health.error);
+    const sampling = { temperature: 0.7, top_p: 0.85, max_tokens: 2048 };
+    if (health.version === '1.19.6') {
+      await assert.rejects(runOcChat({
+        providerId: 'custom', providerBaseUrl: `http://127.0.0.1:${gateway.port}/v1`,
+        apiKey: 'sk-test-123', model: 'test-mini', conversationId: 'unsupported-sampling',
+        options: sampling, messages: [{ role: 'user', content: 'Sampling rejection probe' }],
+        workdir: process.env.SACHET_WORKDIR, signal: controller.signal, emit: () => {},
+      }), /1\.19\.6: opsi .*belum didukung/);
+      assert.equal(gateway.requests.length, 0, 'unsupported options must fail before provider execution');
+    }
     const added = await runOcChat({
       providerId: 'custom', providerBaseUrl: `http://127.0.0.1:${gateway.port}/v1`,
       apiKey: 'sk-test-123', model: 'test-mini', conversationId: 'smoke',
-      options: { temperature: 0.7, top_p: 0.85, max_tokens: 2048 },
+      options: health.version === '1.19.6' ? {} : sampling,
       messages: [{ role: 'user', content: 'Run printf SACHET_TOOL_OK with bash and report the result.' }],
       workdir: process.env.SACHET_WORKDIR, signal: controller.signal, emit: (e) => events.push(e),
     });
     assert.ok(gateway.requests.length >= 2, 'engine must call the provider again after executing the tool');
-    for (const request of gateway.requests) {
-      assert.equal(request.temperature, 0.7, 'temperature must reach the provider');
-      assert.equal(request.top_p, 0.85, 'top_p must reach the provider');
-      assert.equal(request.max_tokens, 2048, 'max_tokens must reach the provider');
+    if (health.version === '2.4.2') {
+      for (const request of gateway.requests) {
+        assert.equal(request.temperature, 0.7, 'temperature must reach the provider');
+        assert.equal(request.top_p, 0.85, 'top_p must reach the provider');
+        assert.equal(request.max_tokens, 2048, 'max_tokens must reach the provider');
+      }
     }
     assert.ok(gateway.requests[1].messages.some((m) => m.role === 'tool' &&
       m.tool_call_id === 'smoke-tool' && JSON.stringify(m.content).includes('SACHET_TOOL_OK')),
@@ -43,7 +55,8 @@ const { runOcChat, killServe, engineHealth } = require('../app/src/main/assets/s
     assert.ok(added.some((m) => m.role === 'assistant' && m.content.includes('SACHET_REPLY_OK')), 'provider reply must reach app messages');
     assert.equal(events.at(-1).type, 'done');
     console.log(JSON.stringify({ version: health.version, providerRequests: gateway.requests.length,
-      realToolExecution: true, replyReceived: true }));
+      realToolExecution: true, replyReceived: true,
+      sampling: health.version === '1.19.6' ? 'explicitly-rejected; native defaults tested' : 'verified-at-provider' }));
   } catch (error) {
     // Only structural diagnostics: no prompts, credentials or provider bodies.
     console.error(JSON.stringify({ providerRequests: gateway.requests.length,
