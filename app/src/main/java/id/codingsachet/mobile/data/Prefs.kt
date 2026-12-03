@@ -177,8 +177,8 @@ class Prefs(ctx: Context) {
         get() = sp.getString("schemeId", "coding") ?: "coding"
         set(v) = sp.edit().putString("schemeId", v).apply()
 
-    /** System prompt pinned by the active scheme (blank = the default
-     *  coding-agent prompt). Sent per request — swapping never needs a
+    /** System prompt pinned by the active scheme (blank = stock OpenCode
+     *  instructions). Sent per request — swapping never needs a
      *  server reset. */
     var schemePrompt: String
         get() = sp.getString("schemePrompt", "") ?: ""

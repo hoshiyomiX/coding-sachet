@@ -359,6 +359,7 @@ class AgentApi(private val port: () -> Int) {
         options: JsonObject? = null,
         workdir: String? = null,
         sessionId: String? = null,
+        agent: String = "build",
         onEvent: (JsonObject) -> Unit,
         onError: (String, ErrorKind) -> Unit,
         onClosed: () -> Unit,
@@ -366,6 +367,7 @@ class AgentApi(private val port: () -> Int) {
         val body = kotlinx.serialization.json.buildJsonObject {
             if (sessionId != null) put("sessionId", JsonPrimitive(sessionId))
             put("model", JsonPrimitive(model))
+            put("agent", JsonPrimitive(agent))
             put("messages", json.encodeToJsonElement(messages))
             if (!systemPrompt.isNullOrBlank()) put("systemPrompt", JsonPrimitive(systemPrompt))
             // Konfigurasi JSON (Settings): OpenAI-compatible request options.

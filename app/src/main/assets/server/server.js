@@ -409,6 +409,8 @@ async function route(req, res) {
       log.wrn('srv', 'chat: body tanpa model/messages');
       return sendJson(res, 400, { error: 'model dan messages wajib' });
     }
+    if (body.agent !== undefined && !['plan', 'build'].includes(body.agent))
+      return sendJson(res, 400, { error: 'agent harus plan atau build' });
 
     // Engine SATU-SATUNYA: OpenCode. Konfigurasi dual-model kunci "oc" di options; kunci asing
     // lain di options diteruskan sebagai settings model (temperature dll.).
@@ -458,6 +460,7 @@ async function route(req, res) {
         systemPrompt: typeof body.systemPrompt === 'string' ? body.systemPrompt : '',
         model: (ocDual && ocDual.orchestrator) || body.model,
         executor: (ocDual && ocDual.executor) || null,
+        agent: body.agent || 'build',
         messages: body.messages,
         options: structuredOptions,
         workdir: typeof body.workdir === 'string' ? body.workdir.slice(0, 512) : undefined,

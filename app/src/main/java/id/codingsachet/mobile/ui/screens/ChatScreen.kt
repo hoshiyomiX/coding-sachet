@@ -46,6 +46,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -160,6 +161,7 @@ fun ChatScreen(
     // Role yang sedang dipilih di top bar — null = tutup sheet.
     var pickRole by remember { mutableStateOf<String?>(null) }
     var input by remember { mutableStateOf("") }
+    var selectedAgent by remember(current?.id) { mutableStateOf(current?.agent ?: "build") }
     var sessionsVersion by remember { mutableIntStateOf(0) }
     val nullLive = remember { MutableStateFlow<LiveTurn?>(null) }
     val nullTokens = remember { MutableStateFlow(0L) }
@@ -308,7 +310,7 @@ fun ChatScreen(
             if (input.isNotBlank()) {
                 val e = engines.getOrPut(ns.id) { ChatEngine(ns) }
                 // T-ML72: orchestrator efektif, bukan model mentah prefs.
-                if (e.send(input, Graph.prefs.orchestratorEffective)) input = ""
+                if (e.send(input, Graph.prefs.orchestratorEffective, selectedAgent)) input = ""
             }
         }
     }
@@ -461,10 +463,7 @@ fun ChatScreen(
                                 Icon(Icons.Filled.Menu, contentDescription = s.sessionsTitle)
                             }
                         },
-                        // T-ML72: title block = dual-model selector — dua chip
-                        // peran (Orchestrator/Executor) yang masing-masing
-                        // membuka picker model untuk peran itu. Menggantikan
-                        // selector model tunggal lama (T-ML28).
+                        // Independent model pickers for the stock Plan/Build agents.
                         title = {
                             Column(
                                 Modifier
@@ -482,14 +481,14 @@ fun ChatScreen(
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     RoleModelChip(
-                                        label = s.dualOrchestrator,
+                                        label = "Plan",
                                         model = Graph.prefs.orchestratorEffective,
                                         highlight = MaterialTheme.colorScheme.primary,
                                         onClick = { pickRole = "orch" },
                                     )
                                     RoleModelChip(
-                                        label = s.dualExecutor,
-                                        model = Graph.prefs.executorEffective.ifBlank { s.executorOffShort },
+                                        label = "Build",
+                                        model = Graph.prefs.executorEffective.ifBlank { Graph.prefs.orchestratorEffective },
                                         highlight = MaterialTheme.colorScheme.tertiary,
                                         onClick = { pickRole = "exec" },
                                     )
@@ -507,6 +506,24 @@ fun ChatScreen(
             bottomBar = {
                 if (tab == 0) {
                 Column {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FilterChip(
+                            selected = selectedAgent == "plan",
+                            onClick = { selectedAgent = "plan" },
+                            enabled = !busyNow,
+                            label = { Text("Plan") },
+                        )
+                        FilterChip(
+                            selected = selectedAgent == "build",
+                            onClick = { selectedAgent = "build" },
+                            enabled = !busyNow,
+                            label = { Text("Build") },
+                        )
+                    }
                     // ---------- meter token (T-ML29) ----------
                     // Kiri: pemakaian sesi ini (usage gateway, semua provider).
                     // Kanan: sisa token (APInex + 100milionseek, T-ML52).
@@ -576,7 +593,7 @@ fun ChatScreen(
                                         // start (e.g. still busy) — it is not lost.
                                         // T-ML72: kirim dengan orchestrator efektif
                                         // (top bar dual-model).
-                                        if (e.send(input, Graph.prefs.orchestratorEffective)) input = ""
+                                        if (e.send(input, Graph.prefs.orchestratorEffective, selectedAgent)) input = ""
                                     },
                                     enabled = input.isNotBlank() && Graph.prefs.orchestratorEffective.isNotBlank(),
                                     modifier = Modifier.size(48.dp),
@@ -742,7 +759,7 @@ fun ChatScreen(
                 // Keep the dialog text when the turn cannot start (busy).
                 // T-ML72: model pengirim = orchestrator efektif (model chat
                 // aktif atau yang dipilih di top bar).
-                if (e.resendFrom(idx, newText, Graph.prefs.orchestratorEffective)) Unit
+                if (e.resendFrom(idx, newText, Graph.prefs.orchestratorEffective, selectedAgent)) Unit
             },
             onDismiss = { editTarget = null },
         )
@@ -939,7 +956,7 @@ private fun ModelTag(model: String?, role: String?) {
         else MaterialTheme.colorScheme.surfaceVariant,
     ) {
         Text(
-            "${if (executor) ROLE_EXECUTOR else ROLE_ORCHESTRATOR} · $model",
+            "${if (executor) "Build" else "Plan"} · $model",
             Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
             style = MaterialTheme.typography.labelSmall,
             fontFamily = FontFamily.Monospace,

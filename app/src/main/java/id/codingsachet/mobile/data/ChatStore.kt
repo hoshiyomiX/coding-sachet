@@ -54,6 +54,7 @@ data class Session(
     var tokensUsed: Long = 0,
     var partialAssistant: Msg? = null,
     var revision: Long = 0,
+    var agent: String = "build",
 ) {
     fun wireHistory(): List<Msg> = messages.toList()
 

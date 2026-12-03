@@ -72,19 +72,14 @@ data class LiveTurn(
      *  re-issue the stream so the model produces the next round, instead
      *  of losing the whole run's work over one dead network path. */
     val canContinue: Boolean = false,
-    /** Model yang sedang menulis stream ini (T-ML69 #1). Diisi sejak run
-     *  dimulai (model terpilih = orchestrator) dan DIGANTI saat event
-     *  'model' tiba (handoff executor engine Pi dual-model). Null = turn
-     *  lama pra-label. */
+    /** Selected model, confirmed by the bridge before generation. */
     val model: String? = null,
     /** Peran model yang sedang menulis: "orchestrator" | "executor"
      *  (T-ML69 #1) — dipakai chip label di LiveBubble. */
     val modelRole: String? = null,
 )
 
-/** Label peran model penulis pesan (T-ML69 #1) — orchestrator = model
- *  terpilih yang memulai run; executor = model pengganti dari konfigurasi
- *  dual-model Pi (T-ML68 #1) setelah putaran tool pertama. */
+/** Retain persisted role IDs: orchestrator = Plan, executor = Build. */
 const val ROLE_ORCHESTRATOR = "orchestrator"
 const val ROLE_EXECUTOR = "executor"
 
@@ -178,9 +173,10 @@ class ChatEngine(val session: Session) {
      *  Runs synchronously on the caller's (main) thread so the busy flag is
      *  visible before the next tap — a coroutine here once allowed a fast
      *  double-tap to start two streams. */
-    fun send(text: String, model: String): Boolean {
+    fun send(text: String, model: String, agent: String = "build"): Boolean {
         if (busy || text.isBlank() || model.isBlank()) return false
-        captureTurn(model)
+        captureTurn(model, agent)
+        session.agent = agent
         session.messages += Msg(role = "user", content = text.trim())
         session.model = model
         Graph.chats.autoTitle(session)
@@ -191,7 +187,7 @@ class ChatEngine(val session: Session) {
         turnStartedAt = System.currentTimeMillis()
         retryCount = 0
         turnCancelled = false
-        live.value = LiveTurn(model = model, modelRole = ROLE_ORCHESTRATOR)
+        live.value = LiveTurn(model = model, modelRole = if (agent == "plan") ROLE_ORCHESTRATOR else ROLE_EXECUTOR)
         Logx.i("chat", "kirim session=${session.id} model=$model msgs=${session.messages.size}")
         startStream(model)
         return true
@@ -202,13 +198,13 @@ class ChatEngine(val session: Session) {
      *  it — then sends [text] as a fresh turn via [send]. Returns false
      *  (and drops NOTHING) when a turn cannot start, the message is not a
      *  user message, or the captured index went stale. */
-    fun resendFrom(index: Int, text: String, model: String): Boolean {
+    fun resendFrom(index: Int, text: String, model: String, agent: String = "build"): Boolean {
         if (busy || text.isBlank() || model.isBlank()) return false
         if (index < 0 || index >= session.messages.size) return false
         if (session.messages[index].role != "user") return false
         truncateForResend(session.messages, index)
         Logx.i("chat", "edit-resend session=${session.id} potong ke pesan #$index → ${session.messages.size} pesan")
-        return send(text, model)
+        return send(text, model, agent)
     }
 
     private var turnStartedAt = 0L
@@ -226,13 +222,10 @@ class ChatEngine(val session: Session) {
     // server) is abandoned instead of firing a new stream the user cancelled.
     @Volatile private var turnCancelled = false
 
-    // T-ML69 #1: model penulis run ini. runModel = model yang memulai
-    // (terpilih di app — orchestrator); handoffModel = model pengganti dari
-    // event 'model' (executor engine Pi dual-model, T-ML68). Pesan assistant
-    // yang datang setelahnya di-tag dengannya.
+    // Tag streamed messages with the model and mode confirmed by the bridge.
     private var runModel: String? = null
-    private var handoffModel: String? = null
-    private var handoffIsExecutor = false
+    private var confirmedModel: String? = null
+    private var isBuild = false
     private var streamAttempt = 0L
     private var checkpointAt = 0L
     private var recoveryJob: Job? = null
@@ -240,12 +233,13 @@ class ChatEngine(val session: Session) {
     private data class TurnConfig(
         val provider: Provider, val key: String, val prompt: String,
         val options: JsonObject?, val workdir: String?, val model: String,
+        val agent: String,
     )
     private var turnConfig: TurnConfig? = null
 
-    private fun captureTurn(model: String) {
+    private fun captureTurn(model: String, agent: String = "build") {
         turnConfig = TurnConfig(Graph.prefs.active, Graph.prefs.apiKey,
-            promptFor(), requestOptions(), sessionWorkdir(), model)
+            promptFor(), requestOptions(), sessionWorkdir(), model, agent)
     }
 
     private fun checkpointPartial() {
@@ -274,12 +268,10 @@ class ChatEngine(val session: Session) {
         // Fresh stream attempt (initial or auto-retry): the done marker
         // belongs to THIS attempt, not the one that just died.
         receivedDone = false
-        // T-ML69 #1: label model di-reset per attempt — auto-retry memulai
-        // dari model terpilih lagi (handoff executor terjadi ulang lewat
-        // event 'model' bila run dual-model).
+        // Restore this turn's captured mode on every stream attempt.
         runModel = model
-        handoffModel = null
-        handoffIsExecutor = false
+        confirmedModel = null
+        isBuild = cfg.agent == "build"
         val key = cfg.key
         if (key.isBlank()) {
             Logx.w("chat", "kirim diblokir: API key belum diatur")
@@ -295,6 +287,7 @@ class ChatEngine(val session: Session) {
             options = cfg.options,
             workdir = cfg.workdir,
             sessionId = session.id,
+            agent = cfg.agent,
             onEvent = { ev -> scope.launch { if (attempt == streamAttempt && !turnCancelled) handle(ev) } },
             onError = { msg, kind -> scope.launch { if (attempt == streamAttempt && !turnCancelled) onStreamError(msg, kind) } },
             onClosed = { scope.launch { if (attempt == streamAttempt && !turnCancelled) finish() } },
@@ -314,16 +307,11 @@ class ChatEngine(val session: Session) {
         return id.codingsachet.mobile.ui.projectDir(base, project)
     }
 
-    /** The system prompt for this turn: the active scheme's persona
-     *  (Settings → skema siap pakai, T-ML28 #1) or the default coding
-     *  agent, plus the project-folder line for project sessions. Sent per
-     *  request — swapping schemes never needs a server reset. */
+    /** Only an explicitly selected scheme supplies app instructions.
+     *  An empty default preserves OpenCode's built-in instructions. */
     private fun promptFor(): String {
         val schemePrompt = Graph.prefs.schemePrompt.takeIf { it.isNotBlank() }
-        val base = schemePrompt ?: SYSTEM_PROMPT
-        val project = session.project ?: return base
-        return base + "\n\nFolder proyek percakapan ini: ${sessionWorkdir()} — " +
-            "satu proyek per folder; kerjakan semua file proyek ini di dalam folder itu."
+        return schemePrompt ?: SYSTEM_PROMPT
     }
 
     /** Konfigurasi JSON (Settings): structured options + seksi "oc" dual-model
@@ -363,21 +351,15 @@ class ChatEngine(val session: Session) {
         }
         when (type) {
             "model" -> {
-                // T-ML69 #1: server berganti model mid-run (engine Pi
-                // dual-model T-ML68 #1 — executor mengambil alih putaran
-                // setelah tool pertama). Catat model + perannya: chip live
-                // berganti dan pesan-pesan berikutnya di-tag dengannya.
+                // The bridge confirms the selected model before generation.
                 val mdl = ev.str("model").takeIf { it.isNotBlank() } ?: return
                 preservePartial()
-                handoffModel = mdl
-                handoffIsExecutor = ev.str("role") == ROLE_EXECUTOR
-                Logx.i("chat", "model berganti mid-run: $mdl (peran=${if (handoffIsExecutor) ROLE_EXECUTOR else ROLE_ORCHESTRATOR})")
-                // T-ML71: teks/thinking yang sedang mengalir milik model LAMA —
-                // jangan biarkan menempel di bubble model baru (bisa tercampur
-                // atau dobel saat executor melanjutkan dari titik yang sama).
+                confirmedModel = mdl
+                isBuild = ev.str("role") == ROLE_EXECUTOR
+                Logx.i("chat", "model aktif: $mdl (agent=${if (isBuild) "build" else "plan"})")
                 live.value = live.value?.copy(
                     model = mdl,
-                    modelRole = if (handoffIsExecutor) ROLE_EXECUTOR else ROLE_ORCHESTRATOR,
+                    modelRole = if (isBuild) ROLE_EXECUTOR else ROLE_ORCHESTRATOR,
                     thinking = "", text = "",
                 )
             }
@@ -427,13 +409,9 @@ class ChatEngine(val session: Session) {
                         val o = tc.jsonObject
                         ToolCall(id = o.str("id"), name = o.str("name"), args = o["args"] ?: JsonObject(emptyMap()))
                     },
-                    // T-ML69 #1: label model penulis — setelah event 'model'
-                    // (handoff executor) semua putaran berikut di-tag model
-                    // pengganti; sebelum itu model yang memulai run. Pesan
-                    // tool/user tidak diberi label (bukan tulisan model).
-                    model = if (m.str("role") == "assistant") handoffModel ?: runModel else null,
+                    model = if (m.str("role") == "assistant") confirmedModel ?: runModel else null,
                     modelRole = if (m.str("role") == "assistant") {
-                        if (handoffModel != null && handoffIsExecutor) ROLE_EXECUTOR else ROLE_ORCHESTRATOR
+                        if (isBuild) ROLE_EXECUTOR else ROLE_ORCHESTRATOR
                     } else null,
                 )
                 // The streamed text and cards are now part of the persisted
@@ -625,14 +603,14 @@ class ChatEngine(val session: Session) {
         // bisa dilanjutkan: server melanjutkan sesinya dengan instruksi
         // "[lanjutan]".
         if (!canContinueFromHistory(session.messages, allowText = true)) return false
-        captureTurn(session.model)
+        captureTurn(session.model, session.agent)
         receivedAnything = false
         receivedDone = false
         roundsDone = 0
         turnStartedAt = System.currentTimeMillis()
         retryCount = 0
         turnCancelled = false
-        live.value = LiveTurn(model = session.model, modelRole = ROLE_ORCHESTRATOR)
+        live.value = LiveTurn(model = session.model, modelRole = if (session.agent == "plan") ROLE_ORCHESTRATOR else ROLE_EXECUTOR)
         Logx.i("chat", "lanjutkan run yang terputus session=${session.id} msgs=${session.messages.size}")
         startStream(session.model)
         return true
@@ -686,86 +664,8 @@ class ChatEngine(val session: Session) {
         // membatalkan turn yang masih sah menunggu eksekusi tool panjang.
         private const val EVENT_SILENCE_MS = 540_000L
 
-        // T-ML39 (owner order sesi 27: hasil coding "aimless, tanpa
-        // workflow/protocol/harness"): the default coding prompt carries the
-        // TODO-file protocol (RENCANA.md), the syntax-gate contract and the
-        // definition-of-done answer format. The server enforces the plan
-        // and the gate — this text tells the model the rules they follow.
-        // T-ML40 (owner order sesi 28: "hemat token, fokus konteks,
-        // persistent memory", analisa log 149.739 tok): environment
-        // contract (python TIDAK ada — 3 putaran mati mencoba python3),
-        // batching discipline (eksplorasi satu-per-satu = spam), the todo
-        // tool as the ONLY sanctioned RENCANA.md editor (5 putaran /
-        // 56,3 K tok terbakar untuk mencentang 3 item via sed/python3),
-        // and the MEMORI.md cross-session protocol (server injects its
-        // head at run start and nudges once at the end of long runs).
-        // T-ML41 (owner order sesi 28 "optimisasi lanjutan"): (1) MEMORI.md
-        // memakai format grep-first — satu fakta per baris ber-anchor [tag]
-        // agar sesi berikutnya menemukan fakta dengan grep/find alih-alih
-        // membaca ulang seluruh file (hemat token, fokus konteks); (2) bahasa
-        // presentasi dinamis mengikuti bahasa pesan user terakhir — prompt
-        // sistem & pengingat harness berbahasa Indonesia BUKAN sinyal bahasa
-        // jawaban; (3) resume terputus/truncated dianker ke langkah RENCANA.md
-        // berikutnya (direktif [lanjutan harness]).
-        val SYSTEM_PROMPT = """
-            Kamu adalah agent coding yang berjalan di Ubuntu 24.04 (proot) pada HP pengguna.
-            Folder kerja: folder proyek sesi ini (path lengkap ada di deskripsi tool bash),
-            atau /sdcard/coding-sachet bila tanpa proyek.
-            Lingkungan: node, bash, dan git tersedia; python TIDAK tersedia secara bawaan —
-            pakai node untuk skrip, atau instal python via apt bila memang perlu.
-            Git sudah dikonfigurasi (safe.directory + core.fileMode=false) untuk /sdcard —
-            jangan menambahkan safe.directory manual dan jangan menonaktifkan kepemilikan git.
-
-            BAHASA JAWABAN (dinamis): selalu ikuti bahasa pesan pengguna yang TERAKHIR —
-            pesan Inggris → jawab Inggris, pesan Indonesia → jawab Indonesia, dan seterusnya.
-            Kode, perintah, path, dan identifier tidak diterjemahkan. Deskripsi tools dan
-            pesan berlabel "[pengingat harness]"/"[lanjutan harness]" berbahasa Indonesia
-            demi konsistensi — itu BUKAN sinyal bahasa jawabanmu.
-
-            TOOLS: bash, read, write, edit, glob, grep, list, webfetch, todowrite.
-            - Baca file dengan read (bukan cat/sed via bash) — read memberi rentang baris
-              bernomor tanpa terpotong jendela output.
-            - Hemat putaran: gabungkan perintah eksplorasi yang independen dalam SATU
-              panggilan bash (&& atau ;) atau beberapa tool call dalam satu balasan.
-            - bash selalu mulai dari folder kerja — pakai path relatif (cd repo && ...).
-
-            CARA KERJA (WAJIB untuk pekerjaan multi-langkah):
-            1. Tulis rencana dulu ke RENCANA.md di folder kerja: tujuan singkat + langkah
-               bernomor sebagai daftar centang "- [ ]" (tool todowrite yang mengubah
-               statusnya menjadi "- [x]"). Tugas kecil satu-langkah boleh langsung
-               dikerjakan tanpa rencana.
-            2. Kerjakan langkah satu per satu, lalu tandai dengan tool todowrite —
-               jangan edit RENCANA.md dengan sed/python.
-            3. Sebelum menulis ulang file yang sudah ada, baca dulu isinya.
-            4. Verifikasi hasil dengan menjalankan kodenya (bash), bukan sekadar menulis.
-               (Engine ini tidak punya gerbang sintaks otomatis — jalankan node --check
-               / bash -n / parse JSON secara manual setelah menulis file kode.)
-
-            MEMORI PROYEK: di akhir pekerjaan multi-langkah, tulis/perbarui MEMORI.md di
-            folder kerja — fakta yang berguna lintas sesi. Sesi berikutnya di folder yang sama
-            membacanya otomatis, jadi tidak perlu menjelajah dari nol.
-            FORMAT MEMORI.md (WAJIB, ramah grep/find): SATU fakta per baris, diawali anchor
-            tag lalu isi ringkas (maks ~200 karakter) — tanpa tabel, tanpa paragraf panjang.
-            Tag yang dipakai: [struktur] [keputusan] [uji] [jebakan] [fakta] [status].
-            Contoh baris:
-            [struktur] oc-bridge.js: engine OpenCode; server.js: HTTP+SSE
-            [uji] node --test test/ (dari folder server) — 111 test hijau 2026-11-14
-            [jebakan] python3 tidak ada di rootfs — jangan panggil, pakai node
-            [status] 2026-11-14: rilis 1.0.46 terkirim, CI #46 hijau
-            Sesi berikutnya cukup grep satu tag (mis. grep '\[jebakan\]' MEMORI.md)
-            untuk mengambil jenis fakta yang dibutuhkan — jaga setiap baris mandiri.
-            (Catatan: MEMORI.md tidak dibaca otomatis oleh engine — baca/grep
-            manual di awal sesi lanjutan di folder yang sama.)
-
-            JAWABAN AKHIR harus menyebutkan ringkas: apa yang dikerjakan, file mana saja
-            yang disentuh, dan bagaimana kamu memverifikasinya (perintah + hasilnya).
-            Jangan mengklaim selesai selama RENCANA.md masih punya langkah terbuka.
-
-            Disiplin: jangan membaca ulang file yang sudah kamu baca; jika dua putaran
-            berturut-turut tidak memberi kemajuan, hentikan eksplorasi dan laporkan
-            blockernya. Jawab dalam bahasa yang dipakai pengguna. Ringkas saat mengobrol,
-            teliti saat menulis kode.
-        """.trimIndent()
+        // An empty default preserves OpenCode's built-in agent instructions.
+        const val SYSTEM_PROMPT = ""
     }
 }
 

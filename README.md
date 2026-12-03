@@ -13,7 +13,7 @@ Lingkungan (rootfs Ubuntu + Node.js) **dibundel di dalam APK** dengan kompresi u
 
 ## Fitur
 
-- **Pilihan penyedia AI**: key dan model, termasuk orchestrator/executor, disimpan terpisah per penyedia. XingChi muncul setelah NgodeAI; daftar model diambil dari gateway. XingChi/Custom tidak diasumsikan gratis atau memiliki API kuota.
+- **Pilihan penyedia AI**: key dan model Plan/Build disimpan terpisah per penyedia. Chat memakai workflow bawaan OpenCode; pilih Plan untuk merencanakan atau Build untuk implementasi, lalu kirim pesan. Dua model memerlukan dukungan pemilihan agent pada engine. XingChi muncul setelah NgodeAI; daftar model diambil dari gateway. XingChi/Custom tidak diasumsikan gratis atau memiliki API kuota.
 - **Custom OpenAI-compatible**: isi Base URL lengkap, misalnya `https://gateway.example/api/v1`, dan API key. Path dipertahankan tanpa menambahkan `/v1`; kredensial dalam URL, query, dan fragmen ditolak. Mengubah endpoint menghapus pilihan model dan status verifikasi Custom sebelumnya.
 - **Percakapan terpisah**: setiap chat memakai identitas sesi engine sendiri. Chat bersamaan mengantre; Stop membatalkan giliran tanpa retry otomatis. Teks parsial disimpan berkala dan dipertahankan saat koneksi terputus.
 - **Environment in-APK**: Ubuntu 24.04.5 + Node.js dikompres `xz -9e` — dibongkar sekali ke penyimpanan aplikasi, tanpa unduhan berulang

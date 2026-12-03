@@ -33,26 +33,56 @@ Pada 1.19.6, event `session.next.*` dinormalisasi dan prompt dibungkus sebagai
 snapshot sesi aktif. Selesainya langkah tool tidak dianggap selesainya turn.
 Stop maupun berakhirnya fase menutup request konfirmasi idle yang tertunda.
 
-Bridge memakai hasil deteksi kemampuan API untuk fork maupun upstream; nomor
-versi hanya menjadi default. Bila dukungan konfigurasi agent/todo berbeda
-dari konfigurasi boot, bridge me-restart child sekali sebelum membuat sesi.
-Perubahan kemampuan lagi setelah restart menjadi error, bukan loop restart.
+Bridge memakai hasil deteksi API untuk fork maupun upstream. Pemilihan agent
+memerlukan endpoint `/api/session/{id}/agent` yang terdeteksi; nomor versi
+tidak cukup untuk menganggap fitur ini tersedia.
 Watchdog membedakan event global, aktivitas sesi, dan progres generasi.
 SSE mendukung CRLF/LF, JSON multiline, dan frame terpotong antar-chunk;
 pesan fallback menyimpan snapshot teks, reasoning, dan hasil tool tanpa replay
-ganda. Handoff yang gagal memulihkan agent serta model; kegagalan rollback
-menghentikan run sebelum prompt berikutnya. Log diagnostik baru hanya memuat
+ganda. Pemilihan agent/model yang gagal membuang sesi sebelum prompt baru
+dikirim; tidak ada kelanjutan otomatis pada peran lain. Log diagnostik memuat
 profil kemampuan, bentuk payload, jenis event, dan jumlah request provider.
 
-Validasi lokal pada 3 Desember 2026: kedua binary ARM64 asli (2.4.2 dan
-1.19.6) lulus alur provider mock → bash → jawaban akhir di proot. ZIP fixture
-aset lulus pemeriksaan kedua bundle, dan manifest yang dirusak ditolak.
-Suite server setelah perbaikan bridge lulus 108 tes, termasuk pergantian versi engine dan
-Stop saat konfirmasi idle tertunda. Smoke test memastikan respons berperan
+Validasi lokal menggunakan mock engine dan fixture sintetis. Binary fork
+1.19.6 tidak diunduh, diperiksa, atau dijalankan lokal untuk perubahan ini.
+Smoke test di CI memastikan respons berperan
 `tool` dengan ID panggilan yang cocok membawa hasil bash kembali ke provider.
-Dua tes `EngineBundleTest` juga lulus dengan compiler Kotlin/JUnit langsung;
-ini menguji helper JVM tanpa membangun aplikasi Android. Build Gradle Android
-masih terhenti karena SDK belum tersedia. Hasil ini belum membuktikan APK final.
+Build/unit test Gradle Android masih terhenti karena SDK belum tersedia.
+Hasil mock tidak membuktikan izin atau perilaku agent pada engine asli,
+rendering Compose, maupun APK final.
+
+## Workflow stock OpenCode
+
+Chat dimulai pada Build. Pengguna dapat memilih Plan, mengirim tugas perencanaan,
+lalu memilih Build dan mengirim instruksi implementasi pada percakapan yang sama.
+Plan memakai model orchestrator; Build memakai model executor bila diisi,
+atau model yang sama dengan Plan. Pilihan agent disimpan bersama sesi aplikasi.
+Kedua pilihan menggunakan agent bawaan engine tanpa mengganti prompt atau izin.
+Engine yang tidak menyediakan pemilihan agent tetap dapat menjalankan Build
+dengan satu model. Permintaan Plan atau dua model ditolak dengan pesan yang jelas.
+
+Konfigurasi yang dihasilkan aplikasi hanya mengatur provider dan opsi model.
+Tidak ada agent `sachet-*`, prompt workflow default, izin global `allow`,
+pemaksaan todo eksperimental, pengingat checklist, atau injeksi memori.
+System prompt/skema yang sengaja dipilih pengguna tetap dikirim.
+Instruksi proyek tetap dikelola OpenCode. File `RENCANA.md`/`MEMORI.md` pengguna
+tidak dihapus; file tersebut tidak menjadi syarat maupun sinyal handoff aplikasi.
+
+Event tool, finish reason, dan terminal hanya diterjemahkan untuk tampilan dan
+lifecycle. Tidak ada handoff otomatis, tool handoff tambahan, plugin workflow,
+atau prompt eksekusi buatan aplikasi. Penggantian agent/model dilakukan sebelum
+prompt pengguna diterima. Sesi engine dari workflow lama dibangun ulang dari
+transcript aplikasi agar instruksi sistem lama tidak terus tersimpan di engine.
+
+Regresi mock mencakup tidak adanya kelanjutan setelah tool Plan, transisi eksplisit
+Plan → Build pada sesi yang sama, pemilihan model, penolakan kemampuan yang tidak
+tersedia, serta kegagalan pemilihan agent/model sebelum prompt. CI engine asli
+tetap diperlukan untuk membuktikan batas izin Plan dan dukungan agent pada tiap versi.
+
+Validasi perubahan workflow pada 3 Desember 2026: `node --test test/*.test.js`
+lulus 106/106 tes. Termasuk Stop saat pemilihan agent dan migrasi sesi workflow
+lama dengan file rencana/memori pengguna tetap utuh. Pemeriksaan sintaks JavaScript
+dan `git diff --check` juga lulus. Uji XingChi dengan autentikasi belum dijalankan.
 
 Sebelum distribusi tetap perlu uji APK terpasang pada perangkat:
 
@@ -63,6 +93,8 @@ Sebelum distribusi tetap perlu uji APK terpasang pada perangkat:
 4. Restart runtime dan lanjutkan percakapan dengan detail pesan panjang serta
    hasil tool dari sebelum restart.
 5. Ganti model, opsi sampling, endpoint dan versi engine; periksa isolasi sesi.
+6. Pilih Plan lalu Build pada sesi yang sama; pastikan model sesuai pilihan,
+   batas izin Plan berlaku, dan tool baca tidak memulai implementasi otomatis.
 
 Smoke test host/proot dan ZIP aset tidak membuktikan instalasi APK Android,
 rendering Compose, atau kompatibilitas gateway eksternal. Build/unit test

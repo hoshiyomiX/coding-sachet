@@ -917,80 +917,15 @@ class CodingSachetUnitTest {
     }
 
     @Test
-    fun defaultCodingPromptPinsWorkflowContract() {
-        // T-ML39 (owner order sesi 27 — hasil coding "aimless, tanpa
-        // workflow/protocol/harness"): the default coding prompt must carry
-        // the TODO-file protocol (RENCANA.md), the FULL tool roster
-        // (read_lines was never mentioned before — AUDIT-TOKEN §6.2#2,
-        // 40/40 field reads used bash cat/sed), the syntax-gate contract,
-        // and the definition-of-done answer format. The server side
-        // (server-side todo-nudge + syntax gate) enforces what this
-        // text promises.
-        // T-ML40 (owner order sesi 28 — analisa log 149.739 tok): the
-        // roster grew to 6 (todo = the sanctioned RENCANA.md editor), the
-        // environment contract must state python is NOT bundled (3 dead
-        // turns tried python3), batching must be taught (exploration
-        // one-by-one = spam), and MEMORI.md carries the cross-session
-        // memory the server injects.
-        val p = ChatEngine.SYSTEM_PROMPT
-        assertTrue("read harus disebut (audit R2a)", p.contains("read"))
-        listOf("bash", "write", "edit", "glob", "grep", "list", "webfetch", "todowrite").forEach {
-            assertTrue("tool $it harus disebut di prompt default", p.contains(it))
-        }
-        assertTrue("protokol RENCANA.md harus ada", p.contains("RENCANA.md"))
-        assertTrue("daftar centang harus diajarkan", p.contains("- [ ]") && p.contains("- [x]"))
-        assertTrue("kontrak gerbang sintaks harus ada", p.contains("gerbang sintaks"))
-        assertTrue("definition-of-done harus ada", p.contains("JAWABAN AKHIR"))
-        // T-ML40: kontrak lingkungan — python TIDAK tersedia bawaan.
-        assertTrue("kontrak lingkungan python harus ada", p.contains("python TIDAK tersedia"))
-        // T-ML40: disiplin batching (anti-spam tool call satu-per-satu).
-        assertTrue("disiplin batching harus diajarkan", p.contains("SATU"))
-        // T-ML40: memori lintas sesi.
-        assertTrue("protokol MEMORI.md harus ada", p.contains("MEMORI.md"))
-        // Persona schemes list the full tool roster too (T-ML39 sweep,
-        // T-ML40: roster 6 tool).
-        Schemes.ALL.filter { it.systemPrompt != null }.forEach {
-            assertTrue(
-                "skema ${it.id} tak menyebut read",
-                it.systemPrompt!!.contains("read")
-            )
-            assertTrue(
-                "skema ${it.id} tak menyebut todowrite",
-                it.systemPrompt!!.contains("todowrite")
-            )
-        }
+    fun defaultCodingPromptPreservesStockOpenCode() {
+        assertEquals("", ChatEngine.SYSTEM_PROMPT)
     }
 
     @Test
-    fun promptPinsTml41Contracts() {
-        // T-ML41 (owner order sesi 28 "optimisasi lanjutan"): (1) MEMORI.md
-        // memakai format grep-first — satu fakta per baris ber-anchor [tag]
-        // dengan tag baku, agar sesi berikutnya bisa grep satu tag alih-alih
-        // membaca ulang seluruh file; (2) bahasa jawaban dinamis mengikuti
-        // bahasa pesan pengguna terakhir, dan pesan harness berbahasa
-        // Indonesia dinyatakan BUKAN sinyal bahasa.
-        val p = ChatEngine.SYSTEM_PROMPT
-        assertTrue(
-            "format MEMORI.md grep-first harus diajarkan",
-            p.contains("SATU fakta per baris") && p.contains("grep")
-        )
-        listOf("[struktur]", "[keputusan]", "[uji]", "[jebakan]", "[fakta]", "[status]").forEach {
-            assertTrue("anchor tag $it harus ada di kontrak MEMORI", p.contains(it))
-        }
-        assertTrue(
-            "kontrak bahasa dinamis harus ada",
-            p.contains("BAHASA JAWABAN (dinamis)")
-        )
-        assertTrue(
-            "harness bukan sinyal bahasa harus dinyatakan",
-            p.contains("BUKAN sinyal bahasa")
-        )
-        Schemes.ALL.filter { it.systemPrompt != null }.forEach {
-            assertTrue(
-                "skema ${it.id} tak mematok bahasa dinamis",
-                it.systemPrompt!!.contains("BAHASA JAWABAN (dinamis)")
-            )
-        }
+    fun stockAgentSelectionSurvivesSessionSnapshot() {
+        val session = Session(id = "stock", title = "t", created = 1L, model = "m", agent = "plan")
+        assertEquals("plan", snapshotSession(session).agent)
+        assertEquals("build", Session(id = "default", title = "t", created = 1L, model = "m").agent)
     }
 
     // ---------- T-ML58 #3: persistensi sesi atomik ----------

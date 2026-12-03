@@ -263,24 +263,6 @@ const config = {
   contextElideHeadChars: Number(process.env.SACHET_CONTEXT_ELIDE_HEAD_CHARS || 160),
   contextElideMinChars: Number(process.env.SACHET_CONTEXT_ELIDE_MIN_CHARS || 400),
 
-  // T-ML39 TODO-protocol enforcement: how many times the agent loop may
-  // bounce a "finished" answer back because RENCANA.md still has
-  // unchecked steps. Bounded so a stubborn model can never trap the run
-  // (owner order: no limits except 15 RPM — this is a prompt-side nudge,
-  // not a turn ceiling; after the budget the answer is accepted).
-  todoNudgeMax: Number(process.env.SACHET_TODO_NUDGE_MAX ?? 2),
-
-  // T-ML40 persistent project memory (owner order sesi 28): MEMORI.md in
-  // the session workdir survives across chats in the same folder. Its
-  // head (memoryInjectMaxChars) is injected into the system prompt at
-  // run start; a long run (≥ memoryNudgeMinTurns) that never touched the
-  // file gets ONE wire-only reminder to write it before the final answer
-  // — the todo-nudge pattern, bounded by memoryNudgeMax. Env overrides:
-  // test suite only.
-  memoryFilename: 'MEMORI.md',
-  memoryInjectMaxChars: Number(process.env.SACHET_MEMORY_INJECT_MAX_CHARS || 1200),
-  memoryNudgeMax: Number(process.env.SACHET_MEMORY_NUDGE_MAX ?? 1),
-  memoryNudgeMinTurns: Number(process.env.SACHET_MEMORY_NUDGE_MIN_TURNS || 5),
 
   // T-ML41 (#3, owner order sesi 28 "optimisasi lanjutan"): how many times
   // the agent loop may bounce a finish_reason=length answer back with a

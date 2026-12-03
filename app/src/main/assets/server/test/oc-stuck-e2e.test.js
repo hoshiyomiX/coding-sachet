@@ -79,7 +79,7 @@ function mockServe(handlers, { schema, waitUnavailable = false, onWait, onSwitch
   return new Promise((resolve) => srv.listen(0, '127.0.0.1', () => resolve({ srv, emit, state, port: srv.address().port })));
 }
 
-async function runChat(port, { messages, executor, version, exercise } = {}) {
+async function runChat(port, { messages, executor, agent, version, exercise } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-e2e-'));
   // "biner opencode" palsu: proxy HTTP yang meneruskan semua request ke mock
   // serve di `port` (bridge spawn proses ini dan memakai port dari --port).
@@ -118,7 +118,7 @@ async function runChat(port, { messages, executor, version, exercise } = {}) {
       await oc.killServe();
       fs.writeFileSync(bin, fs.readFileSync(bin, 'utf8').replace(/opencode v\d+\.\d+\.\d+/, `opencode v${nextVersion}`));
     };
-    try { return await exercise({ run, dir, switchVersion }); }
+    try { return await exercise({ run, dir, workdir, switchVersion }); }
     finally { await oc.killServe(); }
   }
   const events = [];
@@ -127,7 +127,7 @@ async function runChat(port, { messages, executor, version, exercise } = {}) {
   const emit = (e) => events.push(e);
   const added = await runOcChat({
     apiKey: 'k', providerId: 'ngodeai', model: 'm',
-    executor,
+    executor, agent,
     messages: messages || [{ role: 'user', content: 'kerjakan' }],
     emit,
     workdir: fs.mkdtempSync(path.join(os.tmpdir(), 'oc-wd-')),
@@ -140,7 +140,7 @@ async function runChat(port, { messages, executor, version, exercise } = {}) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 describe('T-ML71 E2E flow', () => {
-  test('fork capabilities are loaded at boot before the first session prompt', async () => {
+  test('stock configuration does not restart or inject agents after capability detection', async () => {
     const { srv, port, emit } = await mockServe((body, st, res) => {
       res.writeHead(200); res.end();
       setTimeout(() => emit({ type: 'session.execution.succeeded', data: { sessionID: st.sid } }), 40);
@@ -149,10 +149,10 @@ describe('T-ML71 E2E flow', () => {
       await runChat(port, { version: '1.19.6', exercise: async ({ run, dir }) => {
         await run();
         const boots = fs.readFileSync(path.join(dir, 'boots.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
-        assert.equal(boots.length, 2, 'capability mismatch requires exactly one restart');
+        assert.equal(boots.length, 1);
         assert.equal(boots[0].agent, undefined);
-        assert.ok(boots[1].agent);
-        assert.equal(boots[1].experimental, undefined);
+        assert.equal(boots[0].experimental, undefined);
+        assert.equal(boots[0].permission, undefined);
       } });
     } finally { srv.close(); }
   });
@@ -189,7 +189,7 @@ describe('T-ML71 E2E flow', () => {
     } finally { srv.close(); }
   });
 
-  test('partial handoff restores both agent and model before continuing', async () => {
+  test('failed stock agent selection sends no prompt', async () => {
     const switches = [];
     let prompts = 0;
     const { srv, port, emit } = await mockServe((body, st, res) => {
@@ -205,10 +205,69 @@ describe('T-ML71 E2E flow', () => {
     } });
     try {
       const { events } = await runChat(port, { executor: 'executor-model' });
-      assert.equal(events.some((e) => e.type === 'error'), false);
-      assert.deepEqual(switches.map((s) => s.kind), ['agent', 'model', 'agent', 'model']);
-      assert.equal(switches[3].body.model.id, 'm');
-      assert.equal(prompts, 2);
+      assert.ok(events.some((e) => e.type === 'error' && /pilih agent/.test(e.message)));
+      assert.deepEqual(switches.map((s) => s.kind), ['agent']);
+      assert.equal(prompts, 0);
+    } finally { srv.close(); }
+  });
+
+  test('Stop during agent selection sends no prompt and releases the next turn', async () => {
+    let selected;
+    const selecting = new Promise((resolve) => { selected = resolve; });
+    let switches = 0, prompts = 0;
+    const { srv, port, emit } = await mockServe((body, st, res) => {
+      prompts++;
+      const sid = st.requestSid;
+      res.writeHead(200); res.end();
+      setTimeout(() => emit({ type: 'session.execution.succeeded', data: { sessionID: sid } }), 30);
+    }, { onSwitch: (kind, body, res) => {
+      if (++switches === 1) { selected(); return; }
+      res.writeHead(204); res.end();
+    } });
+    try {
+      await runChat(port, { exercise: async ({ run }) => {
+        const controller = new AbortController();
+        const cancelled = assert.rejects(run({ conversationId: 'selection-stop', agent: 'plan', signal: controller.signal }), /dibatalkan/);
+        await selecting;
+        controller.abort();
+        await cancelled;
+        assert.equal(prompts, 0);
+        await run({ conversationId: 'selection-stop', agent: 'build' });
+        assert.equal(prompts, 1);
+      } });
+    } finally { srv.close(); }
+  });
+
+  test('legacy workflow state is rebuilt without modifying user plan or memory files', async () => {
+    const prompts = [];
+    const { srv, port, emit } = await mockServe((body, st, res) => {
+      const sid = st.requestSid;
+      prompts.push({ sid, text: body.text });
+      res.writeHead(200); res.end();
+      setTimeout(() => {
+        emit({ type: 'session.step.ended', data: { sessionID: sid, assistantMessageID: sid, text: 'stored answer', finish: 'stop' } });
+        emit({ type: 'session.execution.succeeded', data: { sessionID: sid } });
+      }, 30);
+    });
+    try {
+      await runChat(port, { exercise: async ({ run, dir, workdir }) => {
+        const messages = [{ role: 'user', content: 'LEGACY-HISTORY' }];
+        const reply = await run({ conversationId: 'migration', messages });
+        const statePath = fs.readdirSync(dir, { recursive: true }).find((p) => p.endsWith('state.json'));
+        assert.ok(statePath);
+        const file = path.join(dir, statePath);
+        const state = JSON.parse(fs.readFileSync(file));
+        delete state.workflow;
+        fs.writeFileSync(file, JSON.stringify(state));
+        for (const name of ['RENCANA.md', 'MEMORI.md']) fs.writeFileSync(path.join(workdir, name), 'USER-OWNED');
+        // Keep the same engine/session key; user files may already be present.
+        await run({ conversationId: 'migration', messages: [...messages, ...reply, { role: 'user', content: 'continue' }] });
+        assert.notEqual(prompts[0].sid, prompts[1].sid);
+        assert.match(prompts[1].text, /LEGACY-HISTORY/);
+        assert.match(prompts[1].text, /stored answer/);
+        assert.equal(JSON.parse(fs.readFileSync(file)).workflow, 'stock-plan-build-v1');
+        for (const name of ['RENCANA.md', 'MEMORI.md']) assert.equal(fs.readFileSync(path.join(workdir, name), 'utf8'), 'USER-OWNED');
+      } });
     } finally { srv.close(); }
   });
 
@@ -513,7 +572,7 @@ describe('T-ML71 E2E flow', () => {
     assert.ok(events[events.length - 1].type === 'done', 'stream tetap ditutup rapi');
   });
 
-  test('D: dual-model — rencana orchestrator pakai tool → run natural → switch executor → eksekusi tanpa interrupt', async () => {
+  test('D: stock Plan tool calls never trigger Build or an automatic continuation', async () => {
     let phase = 0; // 0 = fase orchestrator, 1 = fase executor
     const { srv, emit, state, port } = await mockServe((body, st, res) => {
       const isExec = phase === 1;
@@ -538,14 +597,14 @@ describe('T-ML71 E2E flow', () => {
         }
       })();
     });
-    const { events } = await runChat(port, { executor: 'm-exec' });
+    const { events } = await runChat(port, { executor: 'm-exec', agent: 'plan' });
     srv.close();
     assert.strictEqual(state.interrupted, 0, 'run orchestrator TIDAK di-interrupt (selesai natural)');
-    assert.strictEqual(state.models, 1, 'switch model ke executor tepat 1x setelah run selesai');
-    assert.strictEqual(state.agents, 1, 'switch agent ke executor tepat 1x setelah run selesai (T-ML82)');
-    assert.ok(events.some((e) => e.type === 'model' && e.role === 'executor'), 'event model/executor ter-emit');
+    assert.strictEqual(state.models || 0, 0, 'no model switch after tools');
+    assert.strictEqual(state.agents, 1, 'only explicit Plan selection');
+    assert.ok(events.some((e) => e.type === 'model' && e.role === 'orchestrator' && e.model === 'm'));
     const types = events.map((e) => e.type);
-    assert.deepStrictEqual(types, ['think', 'tool', 'toolend', 'message', 'toolresult', 'model', 'tool', 'toolend', 'message', 'toolresult', 'done']);
+    assert.deepStrictEqual(types, ['model', 'think', 'tool', 'toolend', 'message', 'toolresult', 'done']);
   });
 
   // Bukti lapangan 2026-11-28 (logcat-125957/-141913, engine v2.4.2): sesi
@@ -626,56 +685,46 @@ describe('T-ML71 E2E flow', () => {
     assert.ok(events[events.length - 1].type === 'done', 'stream tetap ditutup rapi');
   });
 
-  // (Audit rancu 2026-11-29) Switch model ke executor GAGAL → run dilanjutkan
-  // orchestrator; prompt fase eksekusi harus NETRAL (bukan "kamu EXECUTOR"
-  // yang bertolak belakang dengan peran orchestrator di riwayat sesi).
-  test('H: failed model rollback stops the run without another prompt', async () => {
-    const seenPrompts = [];
-    let phase = 0;
-    let failModel = true; // endpoint /model selalu 500 → switch gagal
-    const { srv, emit, state, port } = await mockServe((body, st, res) => {
-      const isExec = phase === 1;
+  test('H: explicit Plan → Build preserves the session; failed model selection admits no prompt', async () => {
+    const prompts = [], switches = [];
+    let failModel = false;
+    const { srv, emit, port } = await mockServe((body, st, res) => {
+      const sid = st.requestSid;
+      prompts.push({ sid, text: body.text });
       res.writeHead(200); res.end();
-      (async () => {
-        const sid = st.sid;
-        await sleep(40);
-        if (!isExec) {
-          phase = 1;
-          seenPrompts.push(body.text || '');
-          emit({ type: 'session.tool.called', data: { sessionID: sid, assistantMessageID: 'a1', id: 't1', name: 'read', input: {} } });
-          emit({ type: 'session.tool.succeeded', data: { sessionID: sid, assistantMessageID: 'a1', id: 't1', output: 'isi' } });
-          emit({ type: 'session.step.ended', data: { sessionID: sid, assistantMessageID: 'a1', text: 'rencana siap', finish: 'tool-calls' } });
-          emit({ type: 'session.execution.succeeded', data: { sessionID: sid } });
-        } else {
-          seenPrompts.push(body.text || '');
-          emit({ type: 'session.text.delta', data: { sessionID: sid, assistantMessageID: 'a2', delta: 'tuntas' } });
-          emit({ type: 'session.step.ended', data: { sessionID: sid, assistantMessageID: 'a2', text: 'tuntas', finish: 'stop' } });
-          emit({ type: 'session.execution.succeeded', data: { sessionID: sid } });
-        }
-      })();
-    });
-    // Sisipkan penanganan /model 500 di depan listener asli server.
-    const listeners = srv.listeners('request').slice();
-    srv.removeAllListeners('request');
-    srv.on('request', (req, res) => {
-      if (failModel && req.method === 'POST' && req.url.match(/\/api\/session\/[^/]+\/model$/)) {
-        res.writeHead(500); res.end('boom'); return;
-      }
-      for (const l of listeners) l(req, res);
-    });
-    const { events } = await runChat(port, { executor: 'm-exec' });
-    srv.close();
-    assert.strictEqual(events.filter((e) => e.type === 'model').length, 0, 'tanpa event model/executor (switch gagal)');
-    assert.equal(seenPrompts.length, 1, 'uncertain agent/model state must not accept another prompt');
-    assert.ok(events.some((e) => e.type === 'error' && e.message.includes('rollback agent/model')));
-    assert.deepStrictEqual(events[events.length - 1].type, 'done');
+      setTimeout(() => {
+        emit({ type: 'session.step.ended', data: { sessionID: sid, assistantMessageID: `a${prompts.length}`, text: 'answer', finish: 'stop' } });
+        emit({ type: 'session.execution.succeeded', data: { sessionID: sid } });
+      }, 30);
+    }, { onSwitch: (kind, body, res) => {
+      switches.push({ kind, body });
+      res.writeHead(kind === 'model' && failModel ? 500 : 204); res.end();
+    } });
+    try {
+      await runChat(port, { exercise: async ({ run }) => {
+        const options = { conversationId: 'stock-flow', executor: 'm-exec' };
+        let messages = [{ role: 'user', content: 'design a change' }];
+        const plan = await run({ ...options, agent: 'plan', messages });
+        messages = [...messages, ...plan, { role: 'user', content: 'implement it' }];
+        const build = await run({ ...options, agent: 'build', messages });
+        assert.equal(prompts[0].sid, prompts[1].sid);
+        assert.equal(prompts[1].text, 'implement it');
+        assert.deepEqual(switches.map((s) => s.kind), ['agent', 'agent', 'model']);
+        assert.deepEqual(switches.filter((s) => s.kind === 'agent').map((s) => s.body.agent), ['plan', 'build']);
+        assert.equal(switches[2].body.model.id, 'm-exec');
+        failModel = true;
+        messages = [...messages, ...build, { role: 'user', content: 'review approach' }];
+        await assert.rejects(run({ ...options, agent: 'plan', messages }), /pilih model plan gagal/);
+        assert.equal(prompts.length, 2);
+      } });
+    } finally { srv.close(); }
   });
 
   // (owner order 2026-11-29) Fallback biner 1.19.6: /openapi.json TANPA
   // endpoint /agent → bridge TIDAK memakai agent harness; dual-model
   // degradasi ke executor tunggal (switch model saja, tanpa fase orchestrator
   // yang akan menunggu instruksi selamanya).
-  test('I: engine 1.19.6 (tanpa /agent) → dual-model degradasi ke executor tunggal', async () => {
+  test('I: engine without agent selection reports unsupported dual-model before prompting', async () => {
     const seenPrompts = [];
     const { srv, emit, state, port } = await mockServe((body, st, res) => {
       res.writeHead(200); res.end();
@@ -702,10 +751,9 @@ describe('T-ML71 E2E flow', () => {
     const { events } = await runChat(port, { executor: 'm-exec', version: '1.19.6' });
     srv.close();
     assert.strictEqual(state.agents || 0, 0, 'endpoint /agent TIDAK dipanggil pada 1.19.6');
-    assert.strictEqual(state.models, 1, 'switch model ke executor tetap 1x (tanpa fase orchestrator)');
-    assert.ok(events.some((e) => e.type === 'model' && e.role === 'executor'), 'event model/executor ter-emit');
-    assert.strictEqual(seenPrompts.length, 1, 'HANYA satu prompt (tanpa re-prompt fase eksekusi)');
-    assert.ok(!events.some((e) => e.type === 'error'), 'degradasi bukan kegagalan');
-    assert.deepStrictEqual(events.map((e) => e.type), ['model', 'text', 'message', 'done']);
+    assert.strictEqual(state.models || 0, 0);
+    assert.strictEqual(seenPrompts.length, 0);
+    assert.ok(events.some((e) => e.type === 'error' && /tidak didukung/.test(e.message)));
+    assert.deepStrictEqual(events.map((e) => e.type), ['error', 'done']);
   });
 });
