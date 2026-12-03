@@ -20,10 +20,10 @@ const { runOcChat, killServe, engineHealth } = require('../app/src/main/assets/s
   ]);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 90000);
+  const events = [];
   try {
     const health = await engineHealth();
     assert.equal(health.ready, true, health.error);
-    const events = [];
     const added = await runOcChat({
       providerId: 'custom', providerBaseUrl: `http://127.0.0.1:${gateway.port}/v1`,
       apiKey: 'sk-test-123', model: 'test-mini', conversationId: 'smoke',
@@ -38,6 +38,11 @@ const { runOcChat, killServe, engineHealth } = require('../app/src/main/assets/s
     assert.equal(events.at(-1).type, 'done');
     console.log(JSON.stringify({ version: health.version, providerRequests: gateway.requests.length,
       realToolExecution: true, replyReceived: true }));
+  } catch (error) {
+    // Only structural diagnostics: no prompts, credentials or provider bodies.
+    console.error(JSON.stringify({ providerRequests: gateway.requests.length,
+      appEventTypes: events.map((e) => e.type), aborted: controller.signal.aborted }));
+    throw error;
   } finally {
     clearTimeout(timer);
     await killServe();

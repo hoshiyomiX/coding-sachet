@@ -15,7 +15,7 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 
-function mockServe(handlers, { schema, waitUnavailable = false, onWait } = {}) {
+function mockServe(handlers, { schema, waitUnavailable = false, onWait, onSwitch } = {}) {
   const state = { events: [], listeners: new Set(), sid: null, interrupted: 0 };
   const srv = http.createServer((req, res) => {
     // SSE HARUS di-attach sinkron di level request, BUKAN di dalam
@@ -62,6 +62,7 @@ function mockServe(handlers, { schema, waitUnavailable = false, onWait } = {}) {
           res.writeHead(waitUnavailable ? 503 : 204); res.end(); return;
         }
         if (m[1] === 'interrupt') { state.interrupted++; res.writeHead(200); res.end(); return; }
+        if (onSwitch && ['model', 'agent'].includes(m[1])) { onSwitch(m[1], JSON.parse(body), res); return; }
         if (m[1] === 'model') { state.models = (state.models || 0) + 1; res.writeHead(204); res.end(); return; }
         if (m[1] === 'agent') { state.agents = (state.agents || 0) + 1; res.writeHead(204); res.end(); return; }
         handlers(JSON.parse(body || '{}'), state, res);
@@ -86,6 +87,7 @@ async function runChat(port, { messages, executor, version, exercise } = {}) {
     'const http=require("http");',
     `const target={host:"127.0.0.1",port:${port}};`,
     'if (process.argv.includes("--version")) { console.log("opencode v' + (version || '2.4.2') + '"); process.exit(0); }',
+    'const fs=require("fs"),path=require("path");const cfg=process.env.XDG_CONFIG_HOME;fs.appendFileSync(path.join(process.env.SACHET_OC_STATE_DIR,"boots.jsonl"),fs.readFileSync(path.join(cfg,"opencode","opencode.json"),"utf8").replace(/\\n/g,"")+"\\n");',
     'const args=process.argv;const i=args.indexOf("--port");const listen=args[i+1];',
     'http.createServer((req,res)=>{',
     ' const r=http.request({...target,path:req.url,method:req.method,headers:req.headers},(p)=>{',
@@ -138,6 +140,78 @@ async function runChat(port, { messages, executor, version, exercise } = {}) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 describe('T-ML71 E2E flow', () => {
+  test('fork capabilities are loaded at boot before the first session prompt', async () => {
+    const { srv, port, emit } = await mockServe((body, st, res) => {
+      res.writeHead(200); res.end();
+      setTimeout(() => emit({ type: 'session.execution.succeeded', data: { sessionID: st.sid } }), 40);
+    });
+    try {
+      await runChat(port, { version: '1.19.6', exercise: async ({ run, dir }) => {
+        await run();
+        const boots = fs.readFileSync(path.join(dir, 'boots.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+        assert.equal(boots.length, 2, 'capability mismatch requires exactly one restart');
+        assert.equal(boots[0].agent, undefined);
+        assert.ok(boots[1].agent);
+        assert.equal(boots[1].experimental, undefined);
+      } });
+    } finally { srv.close(); }
+  });
+
+  test('global plugin events do not shorten the first generation budget', async () => {
+    const { srv, port, emit } = await mockServe((body, st, res) => {
+      res.writeHead(200); res.end();
+      setTimeout(() => emit({ type: 'plugin.added', data: {} }), 20);
+      setTimeout(() => {
+        emit({ type: 'session.step.ended', data: { sessionID: st.sid, assistantMessageID: 'a', text: 'late answer', finish: 'stop' } });
+        emit({ type: 'session.execution.succeeded', data: { sessionID: st.sid } });
+      }, 1000); // beyond the 700ms normal silence budget
+    });
+    try {
+      const { events, added } = await runChat(port);
+      assert.equal(events.some((e) => e.type === 'error'), false);
+      assert.equal(added[0].content, 'late answer');
+    } finally { srv.close(); }
+  });
+
+  test('raw tool_calls finish never confirms idle before the final step', async () => {
+    const { srv, port, emit, state } = await mockServe((body, st, res) => {
+      res.writeHead(200); res.end();
+      setTimeout(() => emit({ type: 'session.step.ended', data: { sessionID: st.sid, assistantMessageID: 'tool', rawFinish: 'tool_calls' } }), 20);
+      setTimeout(() => {
+        assert.equal(st.waits || 0, 0);
+        emit({ type: 'session.step.ended', data: { sessionID: st.sid, assistantMessageID: 'final', text: 'done', finish: 'stop' } });
+      }, 100);
+    }, { schema: { paths: { '/api/session/{id}/agent': {}, '/api/session/{id}/wait': {} } } });
+    try {
+      const { added } = await runChat(port);
+      assert.equal(state.waits, 1);
+      assert.equal(added.at(-1).content, 'done');
+    } finally { srv.close(); }
+  });
+
+  test('partial handoff restores both agent and model before continuing', async () => {
+    const switches = [];
+    let prompts = 0;
+    const { srv, port, emit } = await mockServe((body, st, res) => {
+      res.writeHead(200); res.end();
+      const first = ++prompts === 1;
+      setTimeout(() => {
+        emit({ type: 'session.step.ended', data: { sessionID: st.sid, assistantMessageID: `a${prompts}`, text: first ? 'plan' : 'done', finish: first ? 'tool_calls' : 'stop' } });
+        emit({ type: 'session.execution.succeeded', data: { sessionID: st.sid } });
+      }, 30);
+    }, { onSwitch: (kind, body, res) => {
+      switches.push({ kind, body });
+      res.writeHead(switches.length === 1 ? 500 : 204); res.end();
+    } });
+    try {
+      const { events } = await runChat(port, { executor: 'executor-model' });
+      assert.equal(events.some((e) => e.type === 'error'), false);
+      assert.deepEqual(switches.map((s) => s.kind), ['agent', 'model', 'agent', 'model']);
+      assert.equal(switches[3].body.model.id, 'm');
+      assert.equal(prompts, 2);
+    } finally { srv.close(); }
+  });
+
   test('switching engine versions rebuilds the session with complete prior history', async () => {
     const prompts = [];
     const { srv, port, emit } = await mockServe((body, st, res) => {
@@ -555,7 +629,7 @@ describe('T-ML71 E2E flow', () => {
   // (Audit rancu 2026-11-29) Switch model ke executor GAGAL → run dilanjutkan
   // orchestrator; prompt fase eksekusi harus NETRAL (bukan "kamu EXECUTOR"
   // yang bertolak belakang dengan peran orchestrator di riwayat sesi).
-  test('H: switch executor gagal → fase eksekusi jalan dengan prompt NETRAL (bukan prompt executor)', async () => {
+  test('H: failed model rollback stops the run without another prompt', async () => {
     const seenPrompts = [];
     let phase = 0;
     let failModel = true; // endpoint /model selalu 500 → switch gagal
@@ -592,10 +666,8 @@ describe('T-ML71 E2E flow', () => {
     const { events } = await runChat(port, { executor: 'm-exec' });
     srv.close();
     assert.strictEqual(events.filter((e) => e.type === 'model').length, 0, 'tanpa event model/executor (switch gagal)');
-    assert.ok(seenPrompts.length >= 2, 'fase eksekusi tetap berjalan (degradasi, bukan gagal)');
-    const execPrompt = seenPrompts[seenPrompts.length - 1];
-    assert.ok(!execPrompt.includes('EXECUTOR'), 'prompt fase eksekusi NETRAL saat orchestrator yang jalan');
-    assert.ok(!events.some((e) => e.type === 'error'), 'degradasi bukan kegagalan run');
+    assert.equal(seenPrompts.length, 1, 'uncertain agent/model state must not accept another prompt');
+    assert.ok(events.some((e) => e.type === 'error' && e.message.includes('rollback agent/model')));
     assert.deepStrictEqual(events[events.length - 1].type, 'done');
   });
 

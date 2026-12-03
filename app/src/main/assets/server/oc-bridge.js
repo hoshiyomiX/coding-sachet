@@ -521,14 +521,15 @@ function openEventStream(port, password, filter) {
     res.on('data', (chunk) => {
       buf += chunk;
       if (!everReceived && /(^|\n)data:/.test(buf)) everReceived = true;
-      let idx;
-      while ((idx = buf.indexOf('\n\n')) >= 0) {
-        const frame = buf.slice(0, idx);
-        buf = buf.slice(idx + 2);
-        for (const line of frame.split('\n')) {
-          if (!line.startsWith('data:')) continue;
+      let boundary;
+      while ((boundary = /\r\n\r\n|\n\n|\r\r/.exec(buf))) {
+        const frame = buf.slice(0, boundary.index);
+        buf = buf.slice(boundary.index + boundary[0].length);
+        const data = frame.split(/\r\n|\r|\n/).filter((line) => line.startsWith('data:'))
+          .map((line) => line.slice(5).replace(/^ /, '')).join('\n');
+        if (data) {
           let rec;
-          try { rec = JSON.parse(line.slice(5).trim()); } catch { continue; }
+          try { rec = JSON.parse(data); } catch { log.dbg('oc', 'frame SSE JSON tidak valid'); continue; }
           if (!rec || typeof rec.type !== 'string') continue;
           rec.type = rec.type.replace(/^session\.next\./, 'session.');
           if (filter && !filter(rec)) continue;
@@ -602,7 +603,7 @@ async function detectCaps(port, password, version, signal) {
   const promptPath = Object.keys(paths).find((p) => /^\/api\/session\/\{[^}]+\}\/prompt$/.test(p));
   const promptSchema = paths[promptPath]?.post?.requestBody?.content?.['application/json']?.schema;
   if (promptSchema?.properties) caps.promptEnvelope = !!promptSchema.properties.prompt;
-  caps.waitPath = Object.keys(paths).find((p) => /^\/api\/session\/\{[^}]+\}\/wait$/.test(p)) || null;
+  caps.waitPath = Object.keys(paths).find((p) => /^\/api\/(?:experimental\/)?session\/\{[^}]+\}\/wait$/.test(p)) || null;
   caps.activePath = paths['/api/session/active'] ? '/api/session/active' : null;
   // Kunci config `agent` tidak selalu muncul di openapi (skema longgar) —
   // makanya 1.19.6 dikenali dari ABSENNYA endpoint agent (cukup untuk
@@ -617,7 +618,7 @@ async function detectCaps(port, password, version, signal) {
 }
 
 /** Pastikan serve untuk kunci ini hidup & sehat. Melempar bila biner hilang. */
-async function ensureServe({ apiKey, providerId, providerBaseUrl, model, executor, workdir, options, signal }) {
+async function ensureServe({ apiKey, providerId, providerBaseUrl, model, executor, workdir, options, signal }, finalCaps) {
   if (signal && signal.aborted) throw new Error('dibatalkan');
   const key = sessionKey(providerId, model, executor, workdir, sha(apiKey).slice(0, 12), providerBaseUrl);
   const keyhash = sha(key).slice(0, 16);
@@ -636,7 +637,7 @@ async function ensureServe({ apiKey, providerId, providerBaseUrl, model, executo
   const version = await probeVersion(signal);
   const legacy = /^1\.19\./.test(version);
   writeOpencodeConfig(dir, { provider, model, apiKey, executor, options,
-    caps: { sessionAgent: !legacy, configAgent: !legacy, todoFlag: !legacy } });
+    caps: finalCaps || { sessionAgent: !legacy, configAgent: !legacy, todoFlag: !legacy } });
   const port = await freePort();
   const password = crypto.randomBytes(24).toString('base64url');
   const args = [
@@ -682,10 +683,16 @@ async function ensureServe({ apiKey, providerId, providerBaseUrl, model, executo
       const dflt = { sessionAgent: !legacy, configAgent: !legacy, todoFlag: !legacy, promptEnvelope: legacy };
       entry.caps = await detectCaps(port, password, entry.version, signal).catch(() => dflt);
       if (signal && signal.aborted) throw new Error('dibatalkan');
-      // Config ditulis ULANG dengan caps final (agent/experimental.todo hanya
-      // bila didukung; systemPrompt netral pada mode single-role 1.19.6).
-      writeOpencodeConfig(dir, { provider, model, apiKey, executor, options, caps: entry.caps });
-      log.dbg('oc', `serve ${keyhash} siap (versi ${entry.version || '?'}, caps agent=${entry.caps.sessionAgent} todo=${entry.caps.todoFlag})`);
+      const bootCaps = finalCaps || dflt;
+      if (['configAgent', 'todoFlag'].some((k) => bootCaps[k] !== entry.caps[k])) {
+        const detected = entry.caps;
+        await killServe();
+        if (finalCaps) throw new Error('kemampuan engine berubah setelah restart konfigurasi');
+        // No session exists yet. Restart once to avoid depending on config
+        // watcher/reload semantics that differ between upstream and forks.
+        return ensureServe({ apiKey, providerId, providerBaseUrl, model, executor, workdir, options, signal }, detected);
+      }
+      log.dbg('oc', `serve ${keyhash} siap (versi ${entry.version || '?'}, caps=${JSON.stringify(entry.caps)})`);
       return entry;
     }
     await waitAbortable(400, signal);
@@ -810,7 +817,7 @@ function translate(rec, st) {
       // Normalisasi finish reason: OpenCode 2.4.2 mengirim `finish:"tool-calls"`
       // + `rawFinish:"tool_calls"`; varian lain bisa hanya `tool_calls`
       // (underscore). Sinyal handoff tidak boleh rancu oleh beda penulisan.
-      const finish = (d.finish || d.rawFinish || '').replace(/_/g, '-');
+      const finish = finishReason(d);
       if (finish === 'tool-calls' && st.dualExecutor && !st.executorHanded && !st.handoffPending) {
         st.executorHanded = true;
         st.handoffPending = true;
@@ -836,18 +843,28 @@ function translate(rec, st) {
       const part = d.part;
       if (!part) break;
       const msgId = (d.message && d.message.id) || d.messageID;
-      const acc = st.msgs.get(msgId) || newAcc();
+      if (!msgId) break;
+      const acc = accOf(msgId);
+      acc.parts ||= new Map();
+      const partKey = part.id || part.type;
+      const previous = acc.parts.get(partKey);
+      if (previous === JSON.stringify(part)) break;
+      acc.parts.set(partKey, JSON.stringify(part));
       switch (part.type) {
         case 'reasoning':
           if (part.content) {
-            st.emit({ type: 'think', delta: part.content });
-            acc.thinking += part.content;
+            const old = previous ? JSON.parse(previous).content || '' : '';
+            const delta = part.content.startsWith(old) ? part.content.slice(old.length) : part.content;
+            st.emit({ type: 'think', delta });
+            acc.thinking += delta;
           }
           break;
         case 'text':
           if (part.content) {
-            st.emit({ type: 'text', delta: part.content });
-            acc.text += part.content;
+            const old = previous ? JSON.parse(previous).content || '' : '';
+            const delta = part.content.startsWith(old) ? part.content.slice(old.length) : part.content;
+            st.emit({ type: 'text', delta });
+            acc.text += delta;
           }
           break;
         case 'tool': {
@@ -855,8 +872,10 @@ function translate(rec, st) {
           const name = part.name || 'tool';
           const args = part.args ?? {};
           if (part.state === 'pending' || part.state === 'running') {
-            acc.toolCalls.push({ id, name, args });
-            st.emit({ type: 'tool', id, name, args });
+            if (!acc.toolCalls.some((tc) => tc.id === id)) {
+              acc.toolCalls.push({ id, name, args });
+              st.emit({ type: 'tool', id, name, args });
+            }
           } else if (part.state === 'completed' || part.state === 'failed') {
             const ok = part.state !== 'failed' && !(part.error || part.status === 'error');
             const output = part.output != null ? String(part.output) : '(kosong)';
@@ -872,6 +891,8 @@ function translate(rec, st) {
       if (d.message?.role !== 'assistant') break;
       const msgId = d.message.id;
       const acc = accOf(msgId);
+      if (acc.fallbackEmitted) break;
+      acc.fallbackEmitted = true;
       const msg = {
         role: 'assistant',
         content: d.message.content != null ? d.message.content : acc.text,
@@ -893,6 +914,16 @@ function translate(rec, st) {
   }
 }
 function newAcc() { return { text: '', thinking: '', toolCalls: [], results: new Map(), toolIndex: {} }; }
+
+function finishReason(data) { return String(data?.finish || data?.rawFinish || '').replace(/_/g, '-'); }
+function isRunActivity(rec) {
+  // Legacy message events can omit sessionID. Keep their translation path;
+  // plugin/server events must never affect a session's watchdog.
+  return /^(session\.|message\.|run\.)/.test(rec?.type || '') || rec?.type === 'error';
+}
+function isGenerationProgress(rec) {
+  return isRunActivity(rec) && /^(session\.(reasoning|text|tool|step)\.|message\.)/.test(rec.type);
+}
 
 /** Deteksi event terminal run dari OpenCode (2.4.2; 1.19.6 memakai nama
  *  yang sama). Beberapa nama bisa
@@ -1064,16 +1095,16 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
       // executor dari run sebelumnya, sehingga turn berikutnya melewati
       // orchestrator sepenuhnya. Setel ulang keduanya di AWAL tiap run.
       const mr = await ocRequest(port, password, 'POST', `/api/session/${sid}/model`,
-        { model: { providerID: OC_PROVIDER_ID, id: model } }, 15000);
+        { model: { providerID: OC_PROVIDER_ID, id: model } }, 15000, signal);
       if (mr.status !== 204 && mr.status !== 200)
-        log.wrn('oc', `reset model ke orchestrator gagal: HTTP ${mr.status} ${mr.body.slice(0, 120)}`);
+        throw new Error(`reset model ke orchestrator gagal: HTTP ${mr.status}`);
       else
         log.inf('oc', `model sesi direset ke orchestrator ${model} (sesi dipakai ulang)`);
       if (useHarness) {
         const ar = await ocRequest(port, password, 'POST', `/api/session/${sid}/agent`,
-          { agent: OC_AGENT_ORCH }, 15000);
+          { agent: OC_AGENT_ORCH }, 15000, signal);
         if (ar.status !== 204 && ar.status !== 200)
-          log.wrn('oc', `reset agent ke orchestrator gagal: HTTP ${ar.status} ${ar.body.slice(0, 120)}`);
+          throw new Error(`reset agent ke orchestrator gagal: HTTP ${ar.status}`);
         else
           log.inf('oc', `agent sesi direset ke ${OC_AGENT_ORCH} (sesi dipakai ulang)`);
       }
@@ -1124,11 +1155,10 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
     // jadi silence timer memakai TOOL_SILENCE_MS yang jauh lebih longgar.
     const runPhase = (text) => new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('timeout menunggu session.execution terminal')), config.requestTimeoutMs * 12);
-      // Event yang SUDAH ada sebelum fase ini (stream.events kumulatif lintas
-      // fase) adalah milik fase sebelumnya — jangan dianggap bukti fase ini
-      // hidup. Hanya event BARU (index >= phaseStartIndex) menutup firstEvent.
-      const phaseStartIndex = stream.events.length;
+      // consumed persists across phases; only session generation events
+      // shorten the cold-start budget. Global plugin events are unrelated.
       let lastEventTime = Date.now();
+      let lastSessionEvent = 'none';
       let silenceTimer = null;
       let phaseFinished = false;
       let waitingForIdle = false;
@@ -1171,12 +1201,12 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
               pump(); // pompa ulang dengan stream baru
               return;
             }
-            log.wrn('oc', `diam ${Date.now() - lastEventTime}ms > ${Math.round(budget / 1000)}s tanpa terminal (firstEvent=${firstEvent} openTools=${openTools}${postCompaction ? ', pasca-compaction' : ''}) — run dinyatakan macet`);
+            log.wrn('oc', `diam ${Date.now() - lastEventTime}ms > ${Math.round(budget / 1000)}s tanpa terminal (version=${entry.version} last=${lastSessionEvent} firstEvent=${firstEvent} openTools=${openTools}${postCompaction ? ', pasca-compaction' : ''}) — run dinyatakan macet`);
             clearTimeout(timer);
             silenceTimer = null;
             resolve();
           }
-        }, budget);
+        }, Math.max(1, budget - (Date.now() - lastEventTime)));
       };
       const pump = () => {
         if (phaseFinished) return;
@@ -1207,8 +1237,10 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
         try {
           while (consumed < stream.events.length) {
             const rec = stream.events[consumed++];
+            if (!isRunActivity(rec)) continue;
             lastEventTime = Date.now();
-            if (consumed > phaseStartIndex) firstEvent = false;
+            lastSessionEvent = rec.type;
+            if (isGenerationProgress(rec)) firstEvent = false;
             if (isTerminalEvent(rec)) {
               if (rec.type === 'session.error' || rec.type === 'error' || /failed|interrupted/.test(rec.type)) {
                 terminal = { type: 'error', message: terminalError(rec) || 'session error' };
@@ -1232,7 +1264,7 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
             // Confirm that its agent loop is idle after the final model step;
             // a tool-calls step alone must never complete the app turn.
             if (caps.waitPath && !waitingForIdle && rec.type === 'session.step.ended' &&
-                rec.data && rec.data.finish !== 'tool-calls') {
+                rec.data && finishReason(rec.data) && finishReason(rec.data) !== 'tool-calls') {
               waitingForIdle = true;
               const waitPath = caps.waitPath.replace(/\{[^}]+\}/, sid);
               const confirmIdle = async () => {
@@ -1254,7 +1286,7 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
                 }
                 return response;
               };
-              confirmIdle().then((r) => {
+              confirmIdle().catch(() => ({ status: 0, body: '' })).then((r) => {
                 if (phaseFinished) return;
                 stream.events.push({ type: r.status === 204 ? 'session.execution.succeeded' : 'session.execution.failed',
                   data: { sessionID: sid, message: `Konfirmasi idle OpenCode gagal: HTTP ${r.status} ${r.body.slice(0, 500)}` } });
@@ -1295,7 +1327,7 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
         const pr = await ocRequest(port, password, 'POST', `/api/session/${sid}/prompt`, payload, 30000, signal);
         if (signal && signal.aborted) throw new Error('dibatalkan');
         if (pr.status === 200 || pr.status === 201) {
-          log.dbg('oc', `prompt terkirim sid=${sid}, status=${pr.status}${i ? ' (setelah self-heal)' : ''}`);
+          log.dbg('oc', `prompt terkirim sid=${sid}, status=${pr.status} envelope=${!!caps.promptEnvelope}${i ? ' (setelah self-heal)' : ''}`);
           return;
         }
         if (i === 0 && isBusyRejection(pr.status, pr.body)) {
@@ -1314,9 +1346,9 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
       // koheren), tanpa fase orchestrator yang akan menunggu instruksi.
       if (dualExecutor && !dualMode) {
         const mr = await ocRequest(port, password, 'POST', `/api/session/${sid}/model`,
-          { model: { providerID: OC_PROVIDER_ID, id: dualExecutor } }, 15000);
+          { model: { providerID: OC_PROVIDER_ID, id: dualExecutor } }, 15000, signal);
         if (mr.status !== 204 && mr.status !== 200)
-          log.wrn('oc', `set model eksekusi langsung gagal: HTTP ${mr.status} ${mr.body.slice(0, 120)}`);
+          throw new Error(`set model eksekusi langsung gagal: HTTP ${mr.status}`);
         else {
           log.inf('oc', `dual-model non-harness: executor ${dualExecutor} memimpin langsung (engine tanpa /agent)`);
           emit({ type: 'model', model: dualExecutor, role: 'executor' });
@@ -1336,13 +1368,13 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
       if (tstate.handoffPending && dualExecutor && dualMode && terminal && terminal.type !== 'error') {
         let switchOk = true;
         const ar = await ocRequest(port, password, 'POST', `/api/session/${sid}/agent`,
-          { agent: OC_AGENT_EXEC }, 15000);
+          { agent: OC_AGENT_EXEC }, 15000, signal);
         if (ar.status !== 204 && ar.status !== 200) {
           switchOk = false;
           log.wrn('oc', `switch agent executor gagal: HTTP ${ar.status} ${ar.body.slice(0, 120)}`);
         }
         const mr = await ocRequest(port, password, 'POST', `/api/session/${sid}/model`,
-          { model: { providerID: OC_PROVIDER_ID, id: dualExecutor } }, 15000);
+          { model: { providerID: OC_PROVIDER_ID, id: dualExecutor } }, 15000, signal);
         if (mr.status !== 204 && mr.status !== 200) {
           switchOk = false;
           log.wrn('oc', `switch model executor gagal: HTTP ${mr.status} ${mr.body.slice(0, 120)}`);
@@ -1363,9 +1395,11 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
         if (!switchOk) {
           log.wrn('oc', 'switch executor gagal — fase eksekusi lanjut di orchestrator (agent harness tetap kohuren)');
           const br = await ocRequest(port, password, 'POST', `/api/session/${sid}/agent`,
-            { agent: OC_AGENT_ORCH }, 15000);
-          if (br.status !== 204 && br.status !== 200)
-            log.wrn('oc', `rollback agent ke orchestrator gagal: HTTP ${br.status} ${br.body.slice(0, 120)}`);
+            { agent: OC_AGENT_ORCH }, 15000, signal);
+          const bm = await ocRequest(port, password, 'POST', `/api/session/${sid}/model`,
+            { model: { providerID: OC_PROVIDER_ID, id: model } }, 15000, signal);
+          if (![200, 204].includes(br.status) || ![200, 204].includes(bm.status))
+            throw new Error(`rollback agent/model orchestrator gagal: HTTP ${br.status}/${bm.status}`);
         }
         // T-ML82: re-prompt fase eksekusi wire-minimal — instruksi
         // "[lanjutan] Lanjutkan…" (riwayat tersimpan server-side; peran

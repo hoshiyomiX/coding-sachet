@@ -33,10 +33,21 @@ Pada 1.19.6, event `session.next.*` dinormalisasi dan prompt dibungkus sebagai
 snapshot sesi aktif. Selesainya langkah tool tidak dianggap selesainya turn.
 Stop maupun berakhirnya fase menutup request konfirmasi idle yang tertunda.
 
+Bridge memakai hasil deteksi kemampuan API untuk fork maupun upstream; nomor
+versi hanya menjadi default. Bila dukungan konfigurasi agent/todo berbeda
+dari konfigurasi boot, bridge me-restart child sekali sebelum membuat sesi.
+Perubahan kemampuan lagi setelah restart menjadi error, bukan loop restart.
+Watchdog membedakan event global, aktivitas sesi, dan progres generasi.
+SSE mendukung CRLF/LF, JSON multiline, dan frame terpotong antar-chunk;
+pesan fallback menyimpan snapshot teks, reasoning, dan hasil tool tanpa replay
+ganda. Handoff yang gagal memulihkan agent serta model; kegagalan rollback
+menghentikan run sebelum prompt berikutnya. Log diagnostik baru hanya memuat
+profil kemampuan, bentuk payload, jenis event, dan jumlah request provider.
+
 Validasi lokal pada 3 Desember 2026: kedua binary ARM64 asli (2.4.2 dan
 1.19.6) lulus alur provider mock → bash → jawaban akhir di proot. ZIP fixture
 aset lulus pemeriksaan kedua bundle, dan manifest yang dirusak ditolak.
-Suite server terakhir lulus 102 tes, termasuk pergantian versi engine dan
+Suite server setelah perbaikan bridge lulus 108 tes, termasuk pergantian versi engine dan
 Stop saat konfirmasi idle tertunda. Smoke test memastikan respons berperan
 `tool` dengan ID panggilan yang cocok membawa hasil bash kembali ke provider.
 Dua tes `EngineBundleTest` juga lulus dengan compiler Kotlin/JUnit langsung;
