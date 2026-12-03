@@ -14,7 +14,9 @@ tersebut belum diunduh atau diuji lokal pada perubahan source ini.
 `scripts/smoke-opencode.js` memakai binary asli dan provider HTTP mock lokal.
 Ia mengharuskan dua request provider: tool bash benar-benar dieksekusi,
 hasilnya dikirim kembali ke provider, lalu jawaban akhir mencapai pesan app.
-CI menjalankan smoke test ini pada kedua engine x64. Tes ini tidak membutuhkan
+CI menjalankan smoke test ini pada kedua engine x64 dalam job matrix terpisah
+sebelum build Android. Setiap versi memakai runner bersih; kegagalan salah satu
+versi tidak membatalkan pemeriksaan versi lainnya. Tes ini tidak membutuhkan
 API key eksternal. Tes proxy di suite server tetap meliputi error, Stop,
 antrean, isolasi percakapan, pemulihan konteks dan perubahan opsi.
 
@@ -32,6 +34,14 @@ Pada 1.19.6, event `session.next.*` dinormalisasi dan prompt dibungkus sebagai
 `/wait` mengembalikan 503 karena belum diimplementasikan, bridge memeriksa
 snapshot sesi aktif. Selesainya langkah tool tidak dianggap selesainya turn.
 Stop maupun berakhirnya fase menutup request konfirmasi idle yang tertunda.
+Jika skema prompt menyediakan `resume`, bridge mengirim `resume: true` secara
+eksplisit agar penerimaan pesan juga meminta eksekusi agent loop. HTTP 200 dari
+admission saja bukan bukti bahwa provider telah dipanggil.
+
+Run Release #102 gagal pada smoke 1.19.6 setelah 90 detik: prompt diterima,
+tetapi jumlah request provider tetap nol. Smoke 2.4.2 dan tes Kotlin lulus.
+Perubahan resume dicakup mock yang memisahkan admission dari eksekusi; konfirmasi
+perilaku binary asli tetap dilakukan di CI, tanpa menjalankan fork lokal.
 
 Bridge memakai hasil deteksi API untuk fork maupun upstream. Pemilihan agent
 memerlukan endpoint `/api/session/{id}/agent` yang terdeteksi; nomor versi

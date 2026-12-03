@@ -450,6 +450,7 @@ async function detectCaps(port, password, version, signal) {
   const promptPath = Object.keys(paths).find((p) => /^\/api\/session\/\{[^}]+\}\/prompt$/.test(p));
   const promptSchema = paths[promptPath]?.post?.requestBody?.content?.['application/json']?.schema;
   if (promptSchema?.properties) caps.promptEnvelope = !!promptSchema.properties.prompt;
+  caps.promptResume = promptSchema?.properties?.resume?.type === 'boolean';
   caps.waitPath = Object.keys(paths).find((p) => /^\/api\/(?:experimental\/)?session\/\{[^}]+\}\/wait$/.test(p)) || null;
   caps.activePath = paths['/api/session/active'] ? '/api/session/active' : null;
   return caps;
@@ -1131,7 +1132,10 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
     const sendPrompt = async (text) => {
       for (let i = 0; i < 2; i++) {
         if (signal && signal.aborted) throw new Error('dibatalkan');
-        const payload = caps.promptEnvelope ? { prompt: { text } } : { text };
+        // Some APIs separate durable admission from starting the agent loop.
+        // Request execution explicitly when the discovered schema supports it.
+        const payload = { ...(caps.promptEnvelope ? { prompt: { text } } : { text }),
+          ...(caps.promptResume ? { resume: true } : {}) };
         const pr = await ocRequest(port, password, 'POST', `/api/session/${sid}/prompt`, payload, 30000, signal);
         if (signal && signal.aborted) throw new Error('dibatalkan');
         if (pr.status === 200 || pr.status === 201) {

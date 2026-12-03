@@ -349,6 +349,35 @@ describe('T-ML71 E2E flow', () => {
     } finally { srv.close(); }
   });
 
+  test('prompt admission explicitly resumes execution when advertised by the engine', async () => {
+    let providerTurns = 0;
+    const { srv, port, emit } = await mockServe((body, st, res) => {
+      res.writeHead(200); res.end(JSON.stringify({ data: { admittedSeq: 1 } }));
+      // Admission alone need not execute a provider turn on this API.
+      if (body.resume !== true) return;
+      providerTurns++;
+      assert.equal(body.prompt.text, 'kerjakan');
+      const sid = st.requestSid;
+      setTimeout(() => {
+        emit({ type: 'session.next.step.ended', data: { sessionID: sid, assistantMessageID: 'reply', text: 'executed', finish: 'stop' } });
+      }, 30);
+    }, { schema: { paths: {
+      '/api/session/{sessionID}/wait': {},
+      '/api/session/{sessionID}/prompt': { post: { requestBody: { content: {
+        'application/json': { schema: { properties: {
+          prompt: { type: 'object' }, resume: { type: 'boolean' },
+        } } },
+      } } } },
+    } } });
+    try {
+      const { events, added } = await runChat(port, { version: '1.19.6' });
+      assert.equal(providerTurns, 1);
+      assert.ok(added.some((m) => m.content === 'executed'));
+      assert.equal(events.some((e) => e.type === 'error'), false);
+      assert.equal(events.at(-1).type, 'done');
+    } finally { srv.close(); }
+  });
+
   test('Stop releases the backend queue even when engine never sends a terminal event', async () => {
     let started;
     const promptStarted = new Promise((resolve) => { started = resolve; });

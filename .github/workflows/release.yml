@@ -30,8 +30,33 @@ jobs:
       - name: Engine packaging regression (synthetic fixtures)
         run: python3 scripts/test-engine-packaging.py
 
-  apk:
+  engine-smoke:
     needs: test-agent
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: ['2.4.2', '1.19.6']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Verify engine provider and tool execution
+        env:
+          OC_VERSION: ${{ matrix.engine }}
+          SACHET_OC_SKIP_SMOKE: "1"
+        run: |
+          set -euo pipefail
+          bash scripts/vendor-opencode.sh x86_64
+          SMOKE_DIR="$RUNNER_TEMP/engine-smoke/$OC_VERSION"
+          mkdir -p "$SMOKE_DIR"
+          tar -xzf "app/build/generated/opencodeAssets/x86_64/opencode/opencode-linux-x64-$OC_VERSION.tgz" -C "$SMOKE_DIR"
+          SACHET_OC_BIN="$SMOKE_DIR/opencode" node scripts/smoke-opencode.js
+
+  apk:
+    needs: [test-agent, engine-smoke]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -343,12 +368,6 @@ jobs:
             # pinned engines for this ABI before merging Android assets.
             for OC_VERSION in 2.4.2 1.19.6; do
               OC_VERSION="$OC_VERSION" SACHET_OC_SKIP_SMOKE=1 bash scripts/vendor-opencode.sh "$ABI"
-              if [ "$ABI" = "x86_64" ]; then
-                SMOKE_DIR="$PWD/app/build/engine-smoke/$OC_VERSION"
-                mkdir -p "$SMOKE_DIR"
-                tar -xzf "app/build/generated/opencodeAssets/$ABI/opencode/opencode-linux-x64-$OC_VERSION.tgz" -C "$SMOKE_DIR"
-                SACHET_OC_BIN="$SMOKE_DIR/opencode" node scripts/smoke-opencode.js
-              fi
             done
 
             VC=$(( N * 10 + IDX ))
