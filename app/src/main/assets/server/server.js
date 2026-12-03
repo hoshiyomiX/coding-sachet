@@ -21,7 +21,7 @@ const fs = require('fs');
 const path = require('path');
 const { config, providerById, HOME } = require('./config');
 const { verifyModels } = require('./verify');
-const { runOcChat, ocBundleAvailable, engineHealth, parseDualConfig: parseOcDualConfig } = require('./oc-bridge');
+const { runOcChat, ocBundleAvailable, engineHealth, parseDualConfig: parseOcDualConfig, _internals: { sanitizeModelSettings } } = require('./oc-bridge');
 const { safePath, listDir, readFile, writeFile } = require('./tools');
 const { fetchWithRetry, fetchRetryTimeout, netErrorDetail } = require('./net');
 const log = require('./log');
@@ -412,12 +412,14 @@ async function route(req, res) {
     if (body.agent !== undefined && !['plan', 'build'].includes(body.agent))
       return sendJson(res, 400, { error: 'agent harus plan atau build' });
 
-    // Engine SATU-SATUNYA: OpenCode. Konfigurasi dual-model kunci "oc" di options; kunci asing
-    // lain di options diteruskan sebagai settings model (temperature dll.).
+    // OpenCode is the only engine. Separate Plan/Build model selection from
+    // the strictly validated sampling options before opening a stream.
     const ocDual = parseOcDualConfig(body.options) || null;
     const structuredOptions = body.options && typeof body.options === 'object' && !Array.isArray(body.options)
       ? Object.fromEntries(Object.entries(body.options).filter(([k]) => k !== 'oc'))
       : body.options;
+    try { sanitizeModelSettings(structuredOptions); }
+    catch (e) { return sendJson(res, 400, { error: e.message }); }
     const ocReady = ocBundleAvailable();
     if (ocDual && !ocReady) {
       log.wrn('srv', `kunci "oc" aktif tapi biner opencode tidak ditemukan — dual-model tidak berjalan, run model tunggal`);

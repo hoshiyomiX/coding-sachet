@@ -76,6 +76,22 @@ test('HTTP chat route: engine oc-only — tanpa biner → error JELAS, tanpa fal
   assert.strictEqual(gw.requests.length, 0, 'tidak ada panggilan gateway chat (fallback sudah dihapus)');
 });
 
+test('HTTP chat rejects invalid model options before opening SSE', async (t) => {
+  const { start } = require('../server');
+  const srv = start();
+  t.after(() => new Promise((r) => srv.close(r)));
+  await new Promise((r) => srv.on('listening', r));
+  for (const options of [{ reasoning_effort: 'high' }, { temperature: true }, { max_tokens: 1.5 }, []]) {
+    const response = await fetch(`http://127.0.0.1:${srv.address().port}/api/chat`, {
+      method: 'POST', headers: { 'x-sachet-key': 'sk-test-123', 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'test-pro', messages: [{ role: 'user', content: 'hello' }], options }),
+    });
+    assert.equal(response.status, 400);
+    assert.match(response.headers.get('content-type'), /application\/json/);
+    assert.ok((await response.json()).error);
+  }
+});
+
 test('HTTP server: unknown provider is rejected with 400', async (t) => {
   const gw = await startMockGateway([]);
   t.after(() => gw.close());

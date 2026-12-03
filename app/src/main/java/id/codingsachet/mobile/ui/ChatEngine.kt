@@ -175,7 +175,7 @@ class ChatEngine(val session: Session) {
      *  double-tap to start two streams. */
     fun send(text: String, model: String, agent: String = "build"): Boolean {
         if (busy || text.isBlank() || model.isBlank()) return false
-        captureTurn(model, agent)
+        if (!captureTurn(model, agent)) return false
         session.agent = agent
         session.messages += Msg(role = "user", content = text.trim())
         session.model = model
@@ -237,9 +237,16 @@ class ChatEngine(val session: Session) {
     )
     private var turnConfig: TurnConfig? = null
 
-    private fun captureTurn(model: String, agent: String = "build") {
-        turnConfig = TurnConfig(Graph.prefs.active, Graph.prefs.apiKey,
-            promptFor(), requestOptions(), sessionWorkdir(), model, agent)
+    private fun captureTurn(model: String, agent: String = "build"): Boolean {
+        return try {
+            turnConfig = TurnConfig(Graph.prefs.active, Graph.prefs.apiKey,
+                promptFor(), requestOptions(), sessionWorkdir(), model, agent)
+            true
+        } catch (e: Exception) {
+            turnConfig = null
+            live.value = LiveTurn(busy = false, error = "Konfigurasi JSON: ${e.message}. Periksa Pengaturan.")
+            false
+        }
     }
 
     private fun checkpointPartial() {
@@ -316,26 +323,16 @@ class ChatEngine(val session: Session) {
 
     /** Konfigurasi JSON (Settings): structured options + seksi "oc" dual-model
      *  (engine OpenCode). Satu sumber kebenaran bersama preview Settings.
-     *  Blank/invalid values never block sending — the agent server
-     *  re-sanitizes everything anyway. */
+     *  Invalid saved options block the turn with an actionable error. */
     private fun requestOptions(): JsonObject? {
-        val structured = parsePref(Graph.prefs.requestOptions)
-        val oc = OcOptions.build(
+        return RequestOptions.build(
+            Graph.prefs.requestOptions,
             Graph.prefs.active.id,
             Graph.prefs.ocProvider,
             Graph.prefs.ocOrchestrator,
             Graph.prefs.ocExecutor,
         )
-        if (structured == null && oc == null) return null
-        return buildJsonObject {
-            structured?.forEach { (k, v) -> put(k, v) }
-            oc?.forEach { (k, v) -> put(k, v) }
-        }
     }
-
-    private fun parsePref(raw: String): JsonObject? =
-        if (raw.isBlank()) null
-        else runCatching { json.parseToJsonElement(raw) }.getOrNull() as? JsonObject
 
     private suspend fun handle(ev: JsonObject) {
         bump() // event data apa pun = turn hidup (watchdog diam di-reset)
@@ -603,7 +600,7 @@ class ChatEngine(val session: Session) {
         // bisa dilanjutkan: server melanjutkan sesinya dengan instruksi
         // "[lanjutan]".
         if (!canContinueFromHistory(session.messages, allowText = true)) return false
-        captureTurn(session.model, session.agent)
+        if (!captureTurn(session.model, session.agent)) return false
         receivedAnything = false
         receivedDone = false
         roundsDone = 0

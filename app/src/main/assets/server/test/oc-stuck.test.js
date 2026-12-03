@@ -204,6 +204,17 @@ describe('T-ML71 fase macet tanpa terminal', () => {
 });
 
 describe('stock OpenCode configuration', () => {
+  test('model options reject unsupported fields and invalid types without coercion', () => {
+    const validate = _internals.sanitizeModelSettings;
+    const valid = { temperature: 0.7, top_p: 0.85, max_tokens: 2048 };
+    assert.deepEqual(validate(valid), valid);
+    assert.deepEqual(validate(undefined), {});
+    for (const invalid of [[], 'bad', { temperature: true }, { temperature: NaN },
+      { top_p: '' }, { top_p: 1.1 }, { max_tokens: 1.9 }, { max_tokens: '12junk' },
+      { max_tokens: Number.MAX_SAFE_INTEGER + 1 }, { seed: 1 }, { reasoning_effort: 'high' },
+      { presence_penalty: 0.6 }, { tools: [] }]) assert.throws(() => validate(invalid));
+  });
+
   test('provider configuration leaves built-in prompts, agents, permissions and todo defaults intact', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-role-'));
     try {

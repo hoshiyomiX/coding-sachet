@@ -27,10 +27,16 @@ const { runOcChat, killServe, engineHealth } = require('../app/src/main/assets/s
     const added = await runOcChat({
       providerId: 'custom', providerBaseUrl: `http://127.0.0.1:${gateway.port}/v1`,
       apiKey: 'sk-test-123', model: 'test-mini', conversationId: 'smoke',
+      options: { temperature: 0.7, top_p: 0.85, max_tokens: 2048 },
       messages: [{ role: 'user', content: 'Run printf SACHET_TOOL_OK with bash and report the result.' }],
       workdir: process.env.SACHET_WORKDIR, signal: controller.signal, emit: (e) => events.push(e),
     });
     assert.ok(gateway.requests.length >= 2, 'engine must call the provider again after executing the tool');
+    for (const request of gateway.requests) {
+      assert.equal(request.temperature, 0.7, 'temperature must reach the provider');
+      assert.equal(request.top_p, 0.85, 'top_p must reach the provider');
+      assert.equal(request.max_tokens, 2048, 'max_tokens must reach the provider');
+    }
     assert.ok(gateway.requests[1].messages.some((m) => m.role === 'tool' &&
       m.tool_call_id === 'smoke-tool' && JSON.stringify(m.content).includes('SACHET_TOOL_OK')),
     'bash result must return as the matching tool response to the provider');

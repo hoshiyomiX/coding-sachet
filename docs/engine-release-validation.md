@@ -76,6 +76,23 @@ rendering Compose, maupun APK final.
 
 ## Workflow stock OpenCode
 
+Preset Coding/Brainstorming/Menulis/Analisis memakai sampling bawaan model.
+Preset non-Coding hanya menambahkan instruksi tugas, tanpa mengatur tool/izin
+atau agent. Editor menawarkan `temperature`, `top_p`, dan `max_tokens`; server
+menolak field lain, tipe non-angka, nilai di luar rentang dan batas token pecahan
+sebelum membuka SSE. Builder Kotlin yang sama dipakai preview dan request chat.
+Perubahan draf ditandai; konfigurasi tersimpan dan model Plan/Build ditampilkan.
+Reset konfigurasi tidak mengubah model. Reset model terpisah memakai model chat.
+JSON lama tetap disimpan dan ditampilkan untuk diperbarui secara eksplisit;
+chat ditolak dengan pesan Pengaturan bila JSON tidak valid/tidak didukung.
+Smoke CI kedua versi juga memeriksa tiga opsi pada setiap request provider.
+Pemeriksaan ini belum dijalankan pada binary asli untuk perubahan preset ini.
+Validasi lokal preset: suite server 111/111 lulus, ditambah satu regresi proxy
+untuk konfigurasi opsi kedua versi engine lulus. Syntax JavaScript dan diff
+bersih. Tes Kotlin ditambahkan untuk preset, validasi, builder preview/request,
+dan pergantian model/provider; eksekusi Gradle terhalang Android SDK yang belum
+tersedia. Tidak ada binary fork yang dijalankan atau diperiksa lokal.
+
 Chat dimulai pada Build. Pengguna dapat memilih Plan, mengirim tugas perencanaan,
 lalu memilih Build dan mengirim instruksi implementasi pada percakapan yang sama.
 Plan memakai model orchestrator; Build memakai model executor bila diisi,

@@ -408,12 +408,7 @@ private fun SectionTitle(t: String) {
     Text(t, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
 }
 
-/**
- * Konfigurasi JSON: OpenAI-compatible request-body options merged into
- * every gateway chat call (docs.ngodeai.net). Structured
- * fields + a free-form "JSON tambahan" object; the agent server strips
- * agent-owned keys (model, messages, stream, tools, …) either way.
- */
+/** Supported model options, task presets and independent Plan/Build models. */
 @Composable
 private fun JsonConfigSection() {
     val s = LocalStrings.current
@@ -434,38 +429,31 @@ private fun JsonConfigSection() {
     var optTemp by remember { mutableStateOf(storedField(Graph.prefs.requestOptions, "temperature")) }
     var optTopP by remember { mutableStateOf(storedField(Graph.prefs.requestOptions, "top_p")) }
     var optMaxTok by remember { mutableStateOf(storedField(Graph.prefs.requestOptions, "max_tokens")) }
-    var optPresence by remember { mutableStateOf(storedField(Graph.prefs.requestOptions, "presence_penalty")) }
-    var optFrequency by remember { mutableStateOf(storedField(Graph.prefs.requestOptions, "frequency_penalty")) }
-    var optSeed by remember { mutableStateOf(storedField(Graph.prefs.requestOptions, "seed")) }
-    var optStop by remember { mutableStateOf(storedField(Graph.prefs.requestOptions, "stop")) }
-    var optReasoning by remember { mutableStateOf(storedField(Graph.prefs.requestOptions, "reasoning_effort")) }
+    var storedRaw by remember { mutableStateOf(Graph.prefs.requestOptions) }
+    var storedPrompt by remember { mutableStateOf(Graph.prefs.schemePrompt) }
+    val legacyError = runCatching { id.codingsachet.mobile.ui.RequestOptions.parse(storedRaw) }.exceptionOrNull()?.message
     // Engine aktif: oc satu-satunya (Pi & legacy dihapus). Seksi dual-model
     // selalu tampil.
-    val engineOcActive = true
 
     // Selector dual-model engine oc — persist langsung saat dipilih (tanpa
     // tombol Simpan); preview di bawah dibangun dari builder yang SAMA
     // dengan yang dikirim ChatEngine, jadi yang terlihat = yang terkirim.
     var ocOrch by remember { mutableStateOf(Graph.prefs.ocOrchestrator) }
     var ocExec by remember { mutableStateOf(Graph.prefs.ocExecutor) }
+    var ocProvider by remember { mutableStateOf(Graph.prefs.ocProvider) }
     var ocSheet by remember { mutableStateOf<String?>(null) } // "orch" | "exec" saat sheet terbuka (engine oc)
     var savedNote by remember { mutableStateOf<String?>(null) }
 
     /** Validate the structured fields; null + the first offending label. */
     fun validateStructured(): String? {
-        fun chk(value: String, label: String, min: Double, max: Double, int: Boolean): Boolean {
+        fun chk(value: String, min: Double, max: Double, int: Boolean): Boolean {
             if (value.isBlank()) return true
-            val d = if (int) value.toLongOrNull()?.toDouble() else value.toDoubleOrNull()
+            val d = if (int) value.trim().toLongOrNull()?.toDouble() else value.trim().toDoubleOrNull()
             return d != null && d in min..max
         }
-        if (!chk(optTemp, s.optTemperature, 0.0, 2.0, false)) return s.optTemperature
-        if (!chk(optTopP, s.optTopP, 0.0, 1.0, false)) return s.optTopP
-        if (!chk(optMaxTok, s.optMaxTokens, 1.0, Double.MAX_VALUE, true)) return s.optMaxTokens
-        if (!chk(optPresence, s.optPresencePenalty, -2.0, 2.0, false)) return s.optPresencePenalty
-        if (!chk(optFrequency, s.optFrequencyPenalty, -2.0, 2.0, false)) return s.optFrequencyPenalty
-        if (!chk(optSeed, s.optSeed, -Double.MAX_VALUE, Double.MAX_VALUE, true)) return s.optSeed
-        val stops = optStop.lines().map { it.trim() }.filter { it.isNotEmpty() }
-        if (stops.size > 4) return s.optStop
+        if (!chk(optTemp, 0.0, 2.0, false)) return s.optTemperature
+        if (!chk(optTopP, 0.0, 1.0, false)) return s.optTopP
+        if (!chk(optMaxTok, 1.0, 9007199254740991.0, true)) return s.optMaxTokens
         return null
     }
 
@@ -476,12 +464,6 @@ private fun JsonConfigSection() {
             optTemp.trim().toDoubleOrNull()?.let { put("temperature", JsonPrimitive(it)) }
             optTopP.trim().toDoubleOrNull()?.let { put("top_p", JsonPrimitive(it)) }
             optMaxTok.trim().toLongOrNull()?.let { put("max_tokens", JsonPrimitive(it)) }
-            optPresence.trim().toDoubleOrNull()?.let { put("presence_penalty", JsonPrimitive(it)) }
-            optFrequency.trim().toDoubleOrNull()?.let { put("frequency_penalty", JsonPrimitive(it)) }
-            optSeed.trim().toLongOrNull()?.let { put("seed", JsonPrimitive(it)) }
-            val stops = optStop.lines().map { it.trim() }.filter { it.isNotEmpty() }.take(4)
-            if (stops.isNotEmpty()) put("stop", buildJsonArray { stops.forEach { add(JsonPrimitive(it)) } })
-            if (optReasoning.isNotBlank()) put("reasoning_effort", JsonPrimitive(optReasoning))
         }
     }
 
@@ -491,12 +473,9 @@ private fun JsonConfigSection() {
      *  yang sudah tidak pernah dikirim). */
     fun buildMerged(): Pair<JsonObject?, String?> {
         validateStructured()?.let { return null to it }
-        val structured = buildStructured()
-        val oc = OcOptions.build(Graph.prefs.active.id, Graph.prefs.ocProvider, ocOrch, ocExec)
-        return buildJsonObject {
-            structured.forEach { (k, v) -> put(k, v) }
-            oc?.forEach { (k, v) -> put(k, v) }
-        } to null
+        return runCatching {
+            id.codingsachet.mobile.ui.RequestOptions.build(buildStructured().toString(), Graph.prefs.active.id, ocProvider, ocOrch, ocExec)
+        }.fold({ it to null }, { null to it.message })
     }
 
     val (preview, error) = buildMerged()
@@ -511,25 +490,26 @@ private fun JsonConfigSection() {
     // path: ChatEngine reads these prefs at send time; the agent server
     // applies options + systemPrompt on every /api/chat body and strips
     // agent-owned keys).
-    var schemeId by remember { mutableStateOf(Graph.prefs.schemeId) }
+    val draft = buildStructured().toString()
+    val schemeId = if (error != null || legacyError != null) id.codingsachet.mobile.ui.Schemes.CUSTOM_ID
+        else id.codingsachet.mobile.ui.RequestOptions.presetId(draft, storedPrompt)
+    val unsaved = error != null || runCatching {
+        id.codingsachet.mobile.ui.RequestOptions.parse(storedRaw) != buildStructured()
+    }.getOrDefault(true)
 
     fun applyScheme(sc: id.codingsachet.mobile.ui.Scheme) {
-        schemeId = sc.id
         Graph.prefs.schemeId = sc.id
         Graph.prefs.requestOptions = id.codingsachet.mobile.ui.Schemes.storedOptions(sc)
         // T-ML70: template skema TIDAK lagi menyentuh konfigurasi dual-model
         // (footgun lama: applyScheme diam-diam mengosongkan JSON tambahan
         // tempat kunci "pi" dulu hidup — akar insiden "switch tidak jalan").
         Graph.prefs.schemePrompt = id.codingsachet.mobile.ui.Schemes.storedPrompt(sc)
+        storedRaw = Graph.prefs.requestOptions
+        storedPrompt = Graph.prefs.schemePrompt
         // Reflect the stored template into the editor fields.
         optTemp = storedField(Graph.prefs.requestOptions, "temperature")
         optTopP = storedField(Graph.prefs.requestOptions, "top_p")
         optMaxTok = storedField(Graph.prefs.requestOptions, "max_tokens")
-        optPresence = storedField(Graph.prefs.requestOptions, "presence_penalty")
-        optFrequency = storedField(Graph.prefs.requestOptions, "frequency_penalty")
-        optSeed = storedField(Graph.prefs.requestOptions, "seed")
-        optStop = storedField(Graph.prefs.requestOptions, "stop")
-        optReasoning = storedField(Graph.prefs.requestOptions, "reasoning_effort")
         savedNote = s.jsonSaved
     }
 
@@ -550,6 +530,13 @@ private fun JsonConfigSection() {
         }
     }
     Text(s.schemeHint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    if (schemeId == id.codingsachet.mobile.ui.Schemes.CUSTOM_ID || legacyError != null)
+        Text(if (Graph.prefs.lang == "en") "Custom" else "Kustom")
+    if (legacyError != null) {
+        Text(if (Graph.prefs.lang == "en") "Saved configuration needs updating: $legacyError. Original JSON is preserved until you save or select a preset."
+            else "Konfigurasi tersimpan perlu diperbarui: $legacyError. JSON asli dipertahankan sampai Anda menyimpan atau memilih preset.", color = MaterialTheme.colorScheme.error)
+        Text(storedRaw, fontFamily = FontFamily.Monospace)
+    }
 
     val numKeyboard = KeyboardOptions(keyboardType = KeyboardType.Number)
     OutlinedTextField(value = optTemp, onValueChange = { optTemp = it; savedNote = null },
@@ -561,25 +548,6 @@ private fun JsonConfigSection() {
     OutlinedTextField(value = optMaxTok, onValueChange = { optMaxTok = it; savedNote = null },
         label = { Text(s.optMaxTokens) }, singleLine = true,
         keyboardOptions = numKeyboard, modifier = Modifier.fillMaxWidth())
-    OutlinedTextField(value = optPresence, onValueChange = { optPresence = it; savedNote = null },
-        label = { Text(s.optPresencePenalty) }, singleLine = true,
-        keyboardOptions = numKeyboard, modifier = Modifier.fillMaxWidth())
-    OutlinedTextField(value = optFrequency, onValueChange = { optFrequency = it; savedNote = null },
-        label = { Text(s.optFrequencyPenalty) }, singleLine = true,
-        keyboardOptions = numKeyboard, modifier = Modifier.fillMaxWidth())
-    OutlinedTextField(value = optSeed, onValueChange = { optSeed = it; savedNote = null },
-        label = { Text(s.optSeed) }, singleLine = true,
-        keyboardOptions = numKeyboard, modifier = Modifier.fillMaxWidth())
-    OutlinedTextField(value = optStop, onValueChange = { optStop = it; savedNote = null },
-        label = { Text(s.optStop) },
-        modifier = Modifier.fillMaxWidth())
-
-    Text(s.optReasoningEffort, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
-        listOf("" to s.optReasoningNone, "minimal" to "minimal", "low" to "low", "medium" to "medium", "high" to "high").forEach { (v, label) ->
-            FilterChip(selected = optReasoning == v, onClick = { optReasoning = v; savedNote = null }, label = { Text(label) })
-        }
-    }
 
     // T-ML70 (owner order: "kolom opsi model selectable orchestrator &
     // executor di settings"): selector dual-model engine oc — pilihan
@@ -588,32 +556,35 @@ private fun JsonConfigSection() {
     // Engine oc satu-satunya → seksi selalu tampil.
     SectionTitle(s.ocDualModelSection)
     Text(s.ocDualModelHint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    if (Graph.prefs.ocProvider.isNotBlank() && Graph.prefs.ocProvider != Graph.prefs.active.id) {
+    if (ocProvider.isNotBlank() && ocProvider != Graph.prefs.active.id) {
         Text(s.dualProviderNote, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
     }
     DualModelRow(
         label = s.dualOrchestrator,
-        value = Graph.prefs.ocOrchestrator.ifBlank { s.dualOrchestratorChatModel },
-        selected = Graph.prefs.ocOrchestrator.isNotBlank(),
+        value = ocOrch.ifBlank { s.dualOrchestratorChatModel },
+        selected = ocOrch.isNotBlank(),
         onClick = { ocSheet = "orch" },
     )
     DualModelRow(
         label = s.dualExecutor,
-        value = Graph.prefs.ocExecutor.ifBlank { s.dualExecutorOff },
-        selected = Graph.prefs.ocExecutor.isNotBlank(),
+        value = ocExec.ifBlank { s.dualExecutorOff },
+        selected = ocExec.isNotBlank(),
         onClick = { ocSheet = "exec" },
     )
     ocSheet?.let { which ->
         OcModelSheet(
             isExecutor = which == "exec",
-            current = if (which == "exec") Graph.prefs.ocExecutor else Graph.prefs.ocOrchestrator,
+            current = if (which == "exec") ocExec else ocOrch,
             onPick = { m ->
                 if (which == "exec") {
                     Graph.prefs.ocExecutor = m
+                    ocExec = m
                 } else {
                     Graph.prefs.ocOrchestrator = m
+                    ocOrch = m
                 }
                 Graph.prefs.ocProvider = Graph.prefs.active.id
+                ocProvider = Graph.prefs.active.id
                 ocSheet = null
             },
             onDismiss = { ocSheet = null },
@@ -623,6 +594,17 @@ private fun JsonConfigSection() {
 
     // Live preview of the exact object that will be merged into the request.
     Text(s.jsonPreview, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    if (unsaved) Text(if (Graph.prefs.lang == "en") "Draft — save to apply sampling changes" else "Draf — simpan untuk menerapkan perubahan sampling")
+    val chatModel = Graph.prefs.model
+    val effectiveOc = OcOptions.build(Graph.prefs.active.id, ocProvider, ocOrch, ocExec)?.get("oc")?.jsonObject
+    val planModel = effectiveOc?.get("orchestrator")?.jsonPrimitive?.content ?: chatModel
+    val buildModel = effectiveOc?.get("executor")?.jsonPrimitive?.content ?: planModel
+    Text("Plan: $planModel\nBuild: $buildModel")
+    if (storedPrompt.isNotBlank()) Text(storedPrompt, style = MaterialTheme.typography.bodySmall)
+    if (unsaved && legacyError == null) {
+        Text(if (Graph.prefs.lang == "en") "Saved request options" else "Opsi request tersimpan")
+        Text(id.codingsachet.mobile.ui.RequestOptions.build(storedRaw, Graph.prefs.active.id, ocProvider, ocOrch, ocExec).toString(), fontFamily = FontFamily.Monospace)
+    }
     Surface(shape = RoundedCornerShape(8.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
         Text(
             error?.let { "✗ $it — ${s.jsonInvalid}" } ?: (if (preview != null && preview.keys.isEmpty()) "—" else pretty),
@@ -633,7 +615,8 @@ private fun JsonConfigSection() {
         )
     }
 
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.horizontalScroll(rememberScrollState())) {
         Button(
             onClick = {
                 val (merged, err) = buildMerged()
@@ -641,27 +624,26 @@ private fun JsonConfigSection() {
                     // Structured fields are stored here; the dual-model
                     // selectors persist on pick (T-ML70).
                     Graph.prefs.requestOptions = json.encodeToString(kotlinx.serialization.json.JsonElement.serializer(), buildStructured())
+                    storedRaw = Graph.prefs.requestOptions
+                    Graph.prefs.schemeId = id.codingsachet.mobile.ui.RequestOptions.presetId(storedRaw, storedPrompt)
                     savedNote = s.jsonSaved
                 }
             },
             enabled = error == null,
         ) { Text(s.save) }
         TextButton(onClick = {
-            optTemp = ""; optTopP = ""; optMaxTok = ""; optPresence = ""; optFrequency = ""
-            optSeed = ""; optStop = ""; optReasoning = ""
+            optTemp = ""; optTopP = ""; optMaxTok = ""
             Graph.prefs.requestOptions = ""
-            // Reset mengembalikan dual-model oc ke default aktif.
-            Graph.prefs.ocOrchestrator = OcOptions.DEFAULT_ORCHESTRATOR
-            Graph.prefs.ocExecutor = OcOptions.DEFAULT_EXECUTOR
-            Graph.prefs.ocProvider = OcOptions.DEFAULT_PROVIDER
-            ocOrch = OcOptions.DEFAULT_ORCHESTRATOR
-            ocExec = OcOptions.DEFAULT_EXECUTOR
-            // Reset also returns the scheme to the default coding agent.
-            schemeId = id.codingsachet.mobile.ui.Schemes.DEFAULT_ID
+            storedRaw = ""
             Graph.prefs.schemeId = id.codingsachet.mobile.ui.Schemes.DEFAULT_ID
             Graph.prefs.schemePrompt = ""
+            storedPrompt = ""
             savedNote = s.jsonSaved
         }) { Text(s.jsonReset) }
+        TextButton(onClick = {
+            ocOrch = ""; ocExec = ""; ocProvider = ""
+            Graph.prefs.ocOrchestrator = ""; Graph.prefs.ocExecutor = ""; Graph.prefs.ocProvider = ""
+        }) { Text(if (Graph.prefs.lang == "en") "Reset models" else "Reset model") }
         savedNote?.let { Text(it, Modifier.align(Alignment.CenterVertically), style = MaterialTheme.typography.labelMedium) }
     }
 }

@@ -285,20 +285,19 @@ function writeOpencodeConfig(dir, { provider, model, apiKey, executor, options }
 }
 function providerId(p) { return p && p.id ? p.id : 'app'; }
 
-/** Field request OpenAI-compatible yang aman diteruskan ke settings model
- *  OpenCode (audit #1). Angka divalidasi; kunci lain diabaikan. */
+/** Strict model option contract shared by configuration generation and HTTP validation. */
 function sanitizeModelSettings(options) {
-  if (!options || typeof options !== 'object' || Array.isArray(options)) return {};
+  if (options == null) return {};
+  if (typeof options !== 'object' || Array.isArray(options)) throw new Error('options harus objek JSON');
   const out = {};
-  const num = (k, min, max, int = false) => {
-    const v = options[k];
-    if (v === undefined || v === null) return;
-    const n = int ? Number.parseInt(v, 10) : Number(v);
-    if (Number.isFinite(n) && n >= min && n <= max) out[k] = n;
-  };
-  num('temperature', 0, 2);
-  num('top_p', 0, 1);
-  num('max_tokens', 1, Number.MAX_SAFE_INTEGER, true);
+  const ranges = { temperature: [0, 2], top_p: [0, 1], max_tokens: [1, Number.MAX_SAFE_INTEGER] };
+  for (const [key, value] of Object.entries(options)) {
+    if (!Object.hasOwn(ranges, key)) throw new Error(`Opsi tidak didukung: ${key}`);
+    const [min, max] = ranges[key];
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max ||
+        (key === 'max_tokens' && !Number.isSafeInteger(value))) throw new Error(`Nilai opsi tidak valid: ${key}`);
+    out[key] = value;
+  }
   return out;
 }
 

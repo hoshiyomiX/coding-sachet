@@ -9,10 +9,8 @@ import kotlinx.serialization.json.put
  * ChatEngine (kirim) DAN preview Settings (tampil), jadi apa yang dilihat
  * user di preview PERSIS yang dikirim ke server.
  *
- * Konfigurasi dual-model engine OpenCode (oc-bridge.js): orchestrator
- * merencanakan + memutuskan tool, executor mengambil alih putaran berikutnya
- * setelah putaran tool pertama (via POST /api/session/{id}/model di
- * oc-bridge.js). Kunci "oc" dipisahkan server dari options terstruktur
+ * Plan uses the orchestrator model; Build uses the executor when configured.
+ * The user selects the agent explicitly. Kunci "oc" dipisahkan dari options
  * lain — tidak pernah bocor ke gateway.
  *
  * Aturan validasi (mirror parseDualConfig di oc-bridge.js, digandakan di

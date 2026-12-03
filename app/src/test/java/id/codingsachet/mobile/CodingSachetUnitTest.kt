@@ -33,6 +33,8 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -773,54 +775,48 @@ class CodingSachetUnitTest {
 
     @Test
     fun schemeTemplatesSurviveServerSanitization() {
-        // Every ready-made template must pass the agent server's
-        // sanitizeOptions unchanged: no reserved keys, values in range,
-        // within the 4096-char options budget.
-        val reserved = setOf("model", "messages", "stream", "tools", "tool_choice", "n")
-        val efforts = setOf("minimal", "low", "medium", "high")
-        val json = Json { ignoreUnknownKeys = true }
+        // Every task preset preserves engine sampling and uses the shared contract.
         Schemes.ALL.forEach { sc ->
             assertTrue("skema ${sc.id} tak punya id unik", Schemes.ALL.count { it.id == sc.id } == 1)
             assertTrue("skema ${sc.id}: label ID/EN harus terisi", sc.labelId.isNotBlank() && sc.labelEn.isNotBlank())
-            if (sc.optionsJson.isEmpty()) return@forEach
-            assertTrue("skema ${sc.id}: options > 4096 karakter", sc.optionsJson.length <= 4096)
-            val o = json.parseToJsonElement(sc.optionsJson) as JsonObject
-            assertTrue("skema ${sc.id}: options kosong padahal non-blank", o.isNotEmpty())
-            o.forEach { (k, v) ->
-                assertFalse("skema ${sc.id}: kunci reserved $k", k in reserved)
-                val p = v as? kotlinx.serialization.json.JsonPrimitive
-                    ?: throw AssertionError("skema ${sc.id}: nilai $k bukan primitif")
-                when (k) {
-                    "temperature" -> assertTrue("skema ${sc.id}: temperature di luar 0..2", p.content.toDouble() in 0.0..2.0)
-                    "top_p" -> assertTrue("skema ${sc.id}: top_p di luar 0..1", p.content.toDouble() in 0.0..1.0)
-                    "presence_penalty", "frequency_penalty" ->
-                        assertTrue("skema ${sc.id}: $k di luar -2..2", p.content.toDouble() in -2.0..2.0)
-                    "reasoning_effort" -> assertTrue("skema ${sc.id}: effort tak dikenal", p.content in efforts)
-                    else -> throw AssertionError("skema ${sc.id}: kunci tak dikenal $k")
-                }
-            }
+            assertTrue(id.codingsachet.mobile.ui.RequestOptions.parse(sc.optionsJson).isEmpty())
         }
     }
 
     @Test
     fun codingSchemeIsTheVendorDefaultBaseline() {
         val coding = Schemes.byId("coding")!!
-        // T-ML35: the coding scheme pins the vendor-recommended sampling
-        // baseline explicitly (z.ai GLM-5.3 / NVIDIA bolt-e4b both tune
-        // reasoning models at temperature 1.0 + top_p 0.95) instead of the
-        // old "" (relay-dependent defaults). Persona stays the default
-        // coding-agent prompt.
-        val o = json.parseToJsonElement(coding.optionsJson) as JsonObject
-        assertEquals(2, o.size)
-        assertEquals(1.0, (o["temperature"] as kotlinx.serialization.json.JsonPrimitive).content.toDouble(), 0.0)
-        assertEquals(0.95, (o["top_p"] as kotlinx.serialization.json.JsonPrimitive).content.toDouble(), 0.0)
-        assertNull(coding.systemPrompt)        // default coding-agent prompt
+        // Coding preserves the engine/model defaults and built-in instructions.
+        assertTrue(id.codingsachet.mobile.ui.RequestOptions.parse(coding.optionsJson).isEmpty())
+        assertNull(coding.systemPrompt)
         assertEquals("", Schemes.storedPrompt(coding))
         assertEquals("coding", Schemes.DEFAULT_ID)
-        // Every other scheme pins a persona + at least one option.
+        // Other presets add task instructions, without model sampling overrides.
         Schemes.ALL.filter { it.id != "coding" }.forEach {
             assertFalse("skema ${it.id} tanpa persona", it.systemPrompt.isNullOrBlank())
-            assertTrue("skema ${it.id} tanpa opsi", it.optionsJson.isNotBlank())
+            assertTrue("skema ${it.id} harus memakai sampling bawaan", it.optionsJson.isBlank())
+        }
+    }
+
+    @Test
+    fun requestOptionsValidateSavedAndDraftConfigurations() {
+        val options = id.codingsachet.mobile.ui.RequestOptions
+        val raw = """{"temperature":0.7,"top_p":0.85,"max_tokens":2048}"""
+        val preview = options.build(raw, "custom", "custom", "plan-model", "build-model")
+        assertEquals("plan-model", preview["oc"]!!.jsonObject["orchestrator"]!!.jsonPrimitive.content)
+        assertEquals("build-model", preview["oc"]!!.jsonObject["executor"]!!.jsonPrimitive.content)
+        assertEquals(options.parse(raw), JsonObject(preview.filterKeys { it != "oc" }))
+        assertFalse(options.matches(Schemes.byId("coding")!!, raw, ""))
+        assertTrue(options.matches(Schemes.byId("coding")!!, "", ""))
+        Schemes.ALL.forEach {
+            assertTrue(options.matches(it, Schemes.storedOptions(it), Schemes.storedPrompt(it)))
+        }
+        val changed = options.build(raw, "custom", "custom", "new-plan", "new-build")
+        assertNotEquals(preview["oc"], changed["oc"])
+        assertNull(options.build(raw, "other", "custom", "p", "b")["oc"])
+        for (invalid in listOf("[]", "oops", """{"temperature":true}""", """{"top_p":"0.5"}""",
+            """{"max_tokens":1.9}""", """{"max_tokens":9007199254740992}""", """{"reasoning_effort":"high"}""")) {
+            assertTrue("must reject $invalid", runCatching { options.parse(invalid) }.isFailure)
         }
     }
 

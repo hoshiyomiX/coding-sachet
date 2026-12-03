@@ -157,10 +157,9 @@ class Prefs(ctx: Context) {
         set(v) = sp.edit().putInt("serverFilesVersion", v).apply()
 
     /**
-     * Raw JSON object merged into every gateway chat request (Settings →
-     * Konfigurasi JSON: temperature, top_p, max_tokens, …). Blank = the
-     * gateway's own defaults. The agent server strips reserved keys, so a
-     * hand-edited value can never break the agent loop.
+     * Saved model options passed through OpenCode. Only temperature, top_p,
+     * max_tokens are supported. Blank preserves engine/model defaults.
+     * Legacy JSON is retained until explicitly replaced; invalid options block sending.
      */
     var requestOptions: String
         get() = sp.getString("requestOptions", "") ?: ""
