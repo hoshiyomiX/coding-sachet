@@ -27,6 +27,8 @@ jobs:
         run: |
           cd app/src/main/assets/server
           node --test test/*.test.js
+      - name: Engine packaging regression (synthetic fixtures)
+        run: python3 scripts/test-engine-packaging.py
 
   apk:
     needs: test-agent
@@ -344,7 +346,7 @@ jobs:
               if [ "$ABI" = "x86_64" ]; then
                 SMOKE_DIR="$PWD/app/build/engine-smoke/$OC_VERSION"
                 mkdir -p "$SMOKE_DIR"
-                tar -xzf "app/build/generated/opencodeAssets/$ABI/opencode/opencode-linux-x64-$OC_VERSION.gz" -C "$SMOKE_DIR"
+                tar -xzf "app/build/generated/opencodeAssets/$ABI/opencode/opencode-linux-x64-$OC_VERSION.tgz" -C "$SMOKE_DIR"
                 SACHET_OC_BIN="$SMOKE_DIR/opencode" node scripts/smoke-opencode.js
               fi
             done

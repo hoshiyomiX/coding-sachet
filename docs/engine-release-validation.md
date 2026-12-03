@@ -2,9 +2,14 @@
 
 Release hanya mendukung `arm64-v8a` dan `x86_64`. Kedua versi engine wajib
 disiapkan lewat `scripts/vendor-opencode.sh` sebelum merge assets. Pin SHA256
-arsip resmi ada di `scripts/opencode-releases.json`; binary tidak dipatch.
+ada di `scripts/opencode-releases.json`: arsip upstream untuk 2.4.2 dan binary
+langsung dari rilis `winmin/evil-opencode v1.19.6-unguarded` untuk 1.19.6.
+Binary tidak dipatch oleh script vendor. Arsip APK memakai ekstensi `.tgz`
+agar merger aset Android tidak membuka wrapper `.gz` dan mengubah nama file.
 Gradle menolak aset hilang. CI memeriksa arsip, manifest, ukuran, SHA256 dan
 machine ELF langsung dari APK release/debug dengan `verify-engine-apk.py`.
+Pin 1.19.6 disalin dari metadata aset GitHub rilis yang dipilih; binary fork
+tersebut belum diunduh atau diuji lokal pada perubahan source ini.
 
 `scripts/smoke-opencode.js` memakai binary asli dan provider HTTP mock lokal.
 Ia mengharuskan dua request provider: tool bash benar-benar dieksekusi,

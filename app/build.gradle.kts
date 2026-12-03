@@ -23,7 +23,7 @@ val verifyEngineAssets = tasks.register("verifyEngineAssets") {
             else -> error("OpenCode chat does not support ABI $engineAbi")
         }
         for (version in listOf("2.4.2", "1.19.6")) {
-            for (name in listOf("opencode-$target-$version.gz", "manifest-$target-$version.json")) {
+            for (name in listOf("opencode-$target-$version.tgz", "manifest-$target-$version.json")) {
                 val asset = engineAssets.get().file("opencode/$name").asFile
                 check(asset.isFile && asset.length() > 0) {
                     "Missing OpenCode asset $name. Run OC_VERSION=$version SACHET_OC_SKIP_SMOKE=1 bash scripts/vendor-opencode.sh $engineAbi"
@@ -101,7 +101,9 @@ android {
         // xz-compressed: storing them uncompressed in the APK avoids double
         // compression and lets AssetManager.openFd() report their length.
         noCompress += "xz"
-        noCompress += "gz"
+        // Android's asset merger treats .gz as a transparent wrapper and may
+        // remove its suffix. Use .tgz so the archive name and bytes survive.
+        noCompress += "tgz"
         // T-ML47: the node --test suite under assets/server/test/ runs in CI
         // only — it must never ship inside the APK (~86 KB of JS). Appended
         // to the AGP default pattern; <dir>test prunes any directory named

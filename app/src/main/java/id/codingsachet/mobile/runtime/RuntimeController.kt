@@ -287,7 +287,7 @@ class RuntimeController(
     private fun opencodeAsset(target: String, ver: String): String? {
         val tree = ocTreeBin(target, ver)
         if (runCatching { app.assets.open(tree).use { it.read() >= 0 } }.getOrDefault(false)) return tree
-        for (ext in listOf("xz", "gz")) {
+        for (ext in listOf("tgz", "xz", "gz")) {
             val name = "opencode/opencode-$target-$ver.$ext"
             if (runCatching { app.assets.open(name).use { it.read() >= 0 } }.getOrDefault(false)) return name
         }
