@@ -32,6 +32,8 @@ data class Provider(
      *  provider — APInex /v1/subscription, 100milionseek response headers;
      *  NIM has none and the chip stays hidden). T-ML52. */
     val supportsQuota: Boolean,
+    /** Model catalogue endpoint used to filter endpoint-specific models. */
+    val apiEndpoint: String = "/v1/chat/completions",
 ) {
     /** Free by NAME: the gateway's own free/ tier (intrinsic, needs no
      *  probe). The broader allowFree catalogue and NIM's working-free set
@@ -113,6 +115,7 @@ object Providers {
         id = "xingchi", label = "XingChi", baseUrl = "https://api.xingchiapi.com/v1",
         keyPrefix = "", docsUrl = "https://api.xingchiapi.com", defaultModel = "",
         freeModelPrefix = null, validateViaChat = false, supportsQuota = false,
+        apiEndpoint = "/v1/responses",
     )
 
     val CUSTOM = Provider(

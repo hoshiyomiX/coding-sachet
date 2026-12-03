@@ -272,7 +272,9 @@ function writeOpencodeConfig(dir, { provider, model, apiKey, executor, options }
     // Provider transport only: leave prompts, agents, permissions and todos stock.
     provider: {
       [OC_PROVIDER_ID]: {
-        npm: '@ai-sdk/openai-compatible',
+        npm: provider.apiProtocol === 'responses'
+          ? '@opencode/ai/providers/openai-compatible/responses'
+          : '@ai-sdk/openai-compatible',
         name: provider.label || 'app',
         options: { baseURL: provider.baseUrl, apiKey },
         models,
@@ -284,6 +286,13 @@ function writeOpencodeConfig(dir, { provider, model, apiKey, executor, options }
   fs.writeFileSync(path.join(cfgDir, 'opencode.json'), JSON.stringify(spec, null, 2));
 }
 function providerId(p) { return p && p.id ? p.id : 'app'; }
+
+/** Responses transport is bundled only with the current OpenCode 2.x engine. */
+function validateProviderEngine(provider, version) {
+  if (provider.apiProtocol === 'responses' && version !== '2.4.2') {
+    throw new Error(`${provider.label || 'Provider ini'} memerlukan OpenCode 2.4.2 (Responses API); engine ${version} belum mendukungnya.`);
+  }
+}
 
 /** Strict model option contract shared by configuration generation and HTTP validation. */
 function sanitizeModelSettings(options) {
@@ -506,6 +515,7 @@ async function ensureServe({ apiKey, providerId, providerBaseUrl, model, executo
   await killServe();
 
   const version = await probeVersion(signal);
+  validateProviderEngine(provider, version);
   validateEngineModelSettings(version, options);
   const legacy = /^1\.19\./.test(version);
   writeOpencodeConfig(dir, { provider, model, apiKey, executor, options });
@@ -1286,5 +1296,5 @@ module.exports = {
   ocBundleAvailable,
   parseDualConfig,
   killServe,
-  _internals: { canonicalMsg, hashPrefix, promptFor, writeOpencodeConfig, sanitizeModelSettings, validateEngineModelSettings, isRetryableError, translate, newAcc, isTerminalEvent, terminalError, isBusyRejection, interruptSession, SILENCE_MS, TOOL_SILENCE_MS, FIRST_EVENT_MS, silenceBudget, openEventStream, detectCaps, engineResponds, engineStorageEnv, OC_KNOWN_VERSIONS },
+  _internals: { canonicalMsg, hashPrefix, promptFor, writeOpencodeConfig, sanitizeModelSettings, validateEngineModelSettings, validateProviderEngine, isRetryableError, translate, newAcc, isTerminalEvent, terminalError, isBusyRejection, interruptSession, SILENCE_MS, TOOL_SILENCE_MS, FIRST_EVENT_MS, silenceBudget, openEventStream, detectCaps, engineResponds, engineStorageEnv, OC_KNOWN_VERSIONS },
 };

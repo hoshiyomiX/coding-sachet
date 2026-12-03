@@ -7,7 +7,7 @@ const http = require('http');
 /**
  * Start a mock gateway.
  *
- * script: list of replies, one per received /chat/completions request:
+ * script: list of replies, one per received completion request:
  *   { kind: 'text', text }                → plain assistant text
  *   { kind: 'tools', text, calls: [{id, name, args}] } → tool_calls round
  *   { kind: 'error', status, message }    → non-200 reply (e.g. 429 rate limit)
@@ -77,6 +77,8 @@ function startMockGateway(script, opts = {}) {
   const chatAuths = [];
   const modelRequests = [];
   let chatAttempts = 0;
+  let responsesAttempts = 0;
+  const responsePaths = [];
   let modelAttempts = 0;
   let quotaRequests = 0;
   let catalogueRequests = 0;
@@ -315,6 +317,51 @@ function startMockGateway(script, opts = {}) {
         return;
       }
 
+      if (req.url === '/v1/responses' && req.method === 'POST') {
+        responsesAttempts++;
+        const parsed = JSON.parse(body);
+        requests.push(parsed);
+        chatAuths.push(req.headers.authorization);
+        responsePaths.push(req.url);
+        if (req.headers.authorization !== `Bearer ${key}`) return unauthorized();
+        const reply = script[Math.min(n, script.length - 1)];
+        n++;
+        if (!reply) {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: 'script exhausted' } }));
+          return;
+        }
+        if (reply.kind === 'error') {
+          res.writeHead(reply.status, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: reply.message } }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        const send = (event) => res.write(`data: ${JSON.stringify(event)}\n\n`);
+        if (reply.kind === 'tools') {
+          const call = reply.calls[0];
+          const itemId = `fc_${call.id}`;
+          const args = JSON.stringify(call.args);
+          const item = { type: 'function_call', id: itemId, call_id: call.id, name: call.name, arguments: args };
+          send({ type: 'response.output_item.added', output_index: 0,
+            item: { ...item, status: 'in_progress', arguments: '' } });
+          send({ type: 'response.function_call_arguments.delta', item_id: itemId, output_index: 0, delta: args });
+          send({ type: 'response.output_item.done', output_index: 0, item: { ...item, status: 'completed' } });
+          send({ type: 'response.completed', response: { id: `resp_${n}`, output: [item] } });
+        } else {
+          const text = reply.text || '';
+          const item = { type: 'message', id: `msg_${n}`, role: 'assistant', status: 'completed',
+            content: [{ type: 'output_text', text }] };
+          send({ type: 'response.output_item.added', output_index: 0,
+            item: { type: 'message', id: item.id, role: 'assistant', status: 'in_progress', content: [] } });
+          send({ type: 'response.output_text.delta', output_index: 0, item_id: item.id, delta: text });
+          send({ type: 'response.output_item.done', output_index: 0, item });
+          send({ type: 'response.completed', response: { id: `resp_${n}`, output: [item] } });
+        }
+        res.end();
+        return;
+      }
+
       res.writeHead(404);
       res.end('not found');
     });
@@ -326,10 +373,12 @@ function startMockGateway(script, opts = {}) {
         server,
         port: server.address().port,
         requests,
+        responsePaths,
         chatAuths,
         modelRequests,
         // counters must be read live (a plain property would snapshot 0)
         get chatAttempts() { return chatAttempts; },
+        get responsesAttempts() { return responsesAttempts; },
         get modelAttempts() { return modelAttempts; },
         get quotaRequests() { return quotaRequests; },
         get catalogueRequests() { return catalogueRequests; },

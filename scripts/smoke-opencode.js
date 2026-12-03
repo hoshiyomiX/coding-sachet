@@ -12,6 +12,7 @@ process.env.SACHET_WORKDIR = path.join(dir, 'work');
 fs.mkdirSync(process.env.SACHET_WORKDIR);
 const { startMockGateway } = require('../app/src/main/assets/server/test/mock-gateway');
 const { runOcChat, killServe, engineHealth } = require('../app/src/main/assets/server/oc-bridge');
+const { config } = require('../app/src/main/assets/server/config');
 
 (async () => {
   const gateway = await startMockGateway([
@@ -33,6 +34,12 @@ const { runOcChat, killServe, engineHealth } = require('../app/src/main/assets/s
         workdir: process.env.SACHET_WORKDIR, signal: controller.signal, emit: () => {},
       }), /1\.19\.6: opsi .*belum didukung/);
       assert.equal(gateway.requests.length, 0, 'unsupported options must fail before provider execution');
+      await assert.rejects(runOcChat({
+        providerId: 'xingchi', apiKey: 'sk-test-123', model: 'test-mini',
+        conversationId: 'unsupported-responses', messages: [{ role: 'user', content: 'probe' }],
+        workdir: process.env.SACHET_WORKDIR, signal: controller.signal, emit: () => {},
+      }), /XingChi memerlukan OpenCode 2\.4\.2.*1\.19\.6/);
+      assert.equal(gateway.requests.length, 0, 'unsupported Responses transport must fail before provider execution');
     }
     const added = await runOcChat({
       providerId: 'custom', providerBaseUrl: `http://127.0.0.1:${gateway.port}/v1`,
@@ -54,8 +61,31 @@ const { runOcChat, killServe, engineHealth } = require('../app/src/main/assets/s
     'bash result must return as the matching tool response to the provider');
     assert.ok(added.some((m) => m.role === 'assistant' && m.content.includes('SACHET_REPLY_OK')), 'provider reply must reach app messages');
     assert.equal(events.at(-1).type, 'done');
+
+    if (health.version === '2.4.2') {
+      const responsesGateway = await startMockGateway([
+        { kind: 'tools', calls: [{ id: 'responses-smoke-tool', name: 'bash', args: { command: 'printf SACHET_RESPONSES_TOOL_OK', description: 'Responses API smoke test' } }] },
+        { kind: 'text', text: 'SACHET_RESPONSES_REPLY_OK' },
+      ]);
+      try {
+        config.providers.xingchi.baseUrl = `http://127.0.0.1:${responsesGateway.port}/v1`;
+        const responseAdded = await runOcChat({
+          providerId: 'xingchi', apiKey: 'sk-test-123', model: 'test-mini',
+          conversationId: 'responses-smoke',
+          messages: [{ role: 'user', content: 'Run the smoke-test command using bash and report its result.' }],
+          workdir: process.env.SACHET_WORKDIR, signal: controller.signal, emit: () => {},
+        });
+        assert.equal(responsesGateway.responsesAttempts, 2, 'Responses transport must make a tool round and a final round');
+        assert.deepEqual(responsesGateway.responsePaths, ['/v1/responses', '/v1/responses']);
+        assert.ok(responsesGateway.requests[1].input.some((item) => item.type === 'function_call_output' &&
+          item.call_id === 'responses-smoke-tool' && String(item.output).includes('SACHET_RESPONSES_TOOL_OK')),
+        'tool output must be sent back through Responses API');
+        assert.ok(responseAdded.some((m) => m.role === 'assistant' && m.content.includes('SACHET_RESPONSES_REPLY_OK')),
+          'Responses API final answer must reach app messages');
+      } finally { await responsesGateway.close(); }
+    }
     console.log(JSON.stringify({ version: health.version, providerRequests: gateway.requests.length,
-      realToolExecution: true, replyReceived: true,
+      realToolExecution: true, replyReceived: true, responsesTransport: health.version === '2.4.2' ? 'verified' : 'rejected-before-request',
       sampling: health.version === '1.19.6' ? 'explicitly-rejected; native defaults tested' : 'verified-at-provider' }));
   } catch (error) {
     // Only structural diagnostics: no prompts, credentials or provider bodies.

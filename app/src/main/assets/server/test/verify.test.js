@@ -105,6 +105,23 @@ test('verify: NIM probe path — alive (first SSE chunk), 404 dead, first-chunk 
   assert.strictEqual(probe.messages.length, 1);
 });
 
+test('verify: XingChi uses Responses endpoint and request shape', async (t) => {
+  const gw = await startMockGateway([{ kind: 'text', text: 'pong' }], { key: KEY });
+  t.after(() => gw.close());
+  const provider = { ...require('../config').providers.xingchi, baseUrl: `http://127.0.0.1:${gw.port}/v1` };
+  const { probeModel } = require('../verify');
+  const result = await probeModel({ apiKey: KEY, provider, model: 'xingchi/test-model' });
+  assert.equal(result.ok, true);
+  assert.equal(gw.responsesAttempts, 1);
+  assert.deepEqual(gw.responsePaths, ['/v1/responses']);
+  assert.deepEqual(gw.requests[0].input, [{
+    type: 'message', role: 'user', content: [{ type: 'input_text', text: 'ping' }],
+  }]);
+  assert.equal(gw.requests[0].max_output_tokens, 16);
+  assert.equal(gw.requests[0].stream, true);
+  assert.equal(gw.chatAttempts, 0);
+});
+
 test('verify: NIM probe path — JSON 200 (gateway ignored stream:true) juga hidup; 429 = tak pasti (null)', async (t) => {
   const gw = await startMockGateway([], {
     key: KEY,

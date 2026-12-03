@@ -174,7 +174,7 @@ class AgentApi(private val port: () -> Int) {
                 // default chat path only, mirroring the server's filter.
                 .filter { el ->
                     val ep = (el as? JsonObject)?.get("endpoint") as? JsonPrimitive
-                    ep == null || ep.content == "/v1/chat/completions"
+                    ep == null || ep.content == provider.apiEndpoint
                 }
                 // T-ML64: NgodeAI marks maintenance models status:'inactive'
                 // (400 model_maintenance) — drop them, mirroring the server.

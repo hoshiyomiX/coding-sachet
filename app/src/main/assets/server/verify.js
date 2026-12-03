@@ -146,27 +146,32 @@ async function readUntilAlive(res, firstChunkMs, signal) {
   });
 }
 
-/** Probe ONE model: a tiny streaming chat call, alive when the FIRST data
- *  chunk arrives — mirroring the app's actual chat path (the T-ML24 probe
+/** Probe ONE model: a tiny streaming generation call, alive when the FIRST
+ *  data chunk arrives — mirroring the app's actual chat path (the T-ML24 probe
  *  found two NIM models that only ever answer through SSE). Returns
  *  { ok, ms, reason? } with ok:null = cannot tell. Throws on a dead
  *  gateway path (no point painting every model red) and on 401/403 (the
  *  key itself is bad — the sweep must stop). */
 async function probeModel({ apiKey, provider, model, signal }) {
   const t0 = Date.now();
-  const body = JSON.stringify({
+  const responses = provider.apiProtocol === 'responses';
+  const body = JSON.stringify(responses ? {
+    model,
+    input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'ping' }] }],
+    max_output_tokens: 16,
+    stream: true,
+    store: false,
+  } : {
     model,
     messages: [{ role: 'user', content: 'ping' }],
-    // Tiny on purpose: liveness only needs the model to START answering
-    // (16 tokens leave reasoning models room to open their stream — the
-    // same budget validateKey uses in the app).
+    // Tiny on purpose: liveness only needs the model to START answering.
     max_tokens: 16,
     stream: true,
   });
   let res;
   try {
     res = await fetchWithHeaderBudget(
-      provider.baseUrl + '/chat/completions',
+      provider.baseUrl + (responses ? '/responses' : '/chat/completions'),
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },

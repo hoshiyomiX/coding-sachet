@@ -91,6 +91,20 @@ test('capability discovery resolves refs and allOf, requires POST agent, and han
   } finally { await new Promise((resolve) => server.close(resolve)); }
 });
 
+test('XingChi uses the Responses transport and refuses unsupported engine versions', () => {
+  const provider = { id: 'xingchi', label: 'XingChi', baseUrl: 'https://api.xingchiapi.com/v1', apiProtocol: 'responses' };
+  assert.doesNotThrow(() => _internals.validateProviderEngine(provider, '2.4.2'));
+  assert.throws(() => _internals.validateProviderEngine(provider, '1.19.6'), /XingChi memerlukan OpenCode 2\.4\.2.*1\.19\.6/);
+  assert.doesNotThrow(() => _internals.validateProviderEngine({ apiProtocol: 'chat' }, '1.19.6'));
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-responses-'));
+  try {
+    writeOpencodeConfig(dir, { provider, model: 'xingchi/test-model', apiKey: 'k' });
+    const spec = JSON.parse(fs.readFileSync(path.join(dir, 'opencode', 'opencode.json'), 'utf8'));
+    assert.equal(spec.provider.sachet.npm, '@opencode/ai/providers/openai-compatible/responses');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 describe('T-ML71 silence budget', () => {
   test('anggaran diam tool lebih longgar daripada diam generasi', () => {
     assert.ok(TOOL_SILENCE_MS > SILENCE_MS, `${TOOL_SILENCE_MS} harus > ${SILENCE_MS}`);

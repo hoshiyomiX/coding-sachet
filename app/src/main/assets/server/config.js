@@ -152,6 +152,10 @@ const providers = {
   xingchi: {
     label: 'XingChi',
     baseUrl: process.env.SACHET_XINGCHI_BASE_URL || 'https://api.xingchiapi.com/v1',
+    // XingChi has disabled Chat Completions; its chat models use the
+    // OpenAI-compatible Responses API.
+    apiProtocol: 'responses',
+    apiEndpoint: '/v1/responses',
     rpmLimit: 15,
     rateLimitHint: 'Batas laju XingChi tercapai. Tunggu sebentar lalu coba lagi.',
     maxTokens: null,

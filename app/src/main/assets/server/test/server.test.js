@@ -401,6 +401,27 @@ test('HTTP server: /api/models survives a dropped first connection', async (t) =
   assert.strictEqual(gw.modelAttempts, 2);
 });
 
+test('HTTP server: /api/models includes XingChi Responses models and omits chat-only models', async (t) => {
+  const gw = await startMockGateway([], {
+    key: 'sk-xingchi-test',
+    models: [
+      { id: 'responses-model', endpoint: '/v1/responses' },
+      { id: 'chat-model', endpoint: '/v1/chat/completions' },
+      { id: 'unrestricted-model' },
+    ],
+  });
+  t.after(() => gw.close());
+  const config = useGateways({});
+  const originalBaseUrl = config.providers.xingchi.baseUrl;
+  t.after(() => { config.providers.xingchi.baseUrl = originalBaseUrl; });
+  config.providers.xingchi.baseUrl = `http://127.0.0.1:${gw.port}/v1`;
+
+  const { fetchModels } = require('../server');
+  const { providerById } = require('../config');
+  const ids = await fetchModels('sk-xingchi-test', providerById('xingchi'));
+  assert.deepStrictEqual(ids, ['responses-model', 'unrestricted-model']);
+});
+
 test('HTTP server: extra allowed roots (root mode) are browsable via /api/fs', async (t) => {
   const gw = await startMockGateway([]);
   t.after(() => gw.close());
@@ -529,8 +550,12 @@ test('warm-up: a second round within the spacing window is throttled out', async
   // second — throttled out, so no duplicate round and no duplicate log
   // lines (every warm-up line used to appear twice in Log server).
   assert.strictEqual(warmUpGateways(), false);
+  assert.strictEqual(warmUpGateways({ force: true }), true, 'DNS change may force a fresh round');
+  await waitUntil(() => gw.modelAttempts >= settled + 2);
+  const forced = gw.modelAttempts;
+  assert.strictEqual(warmUpGateways(), false, 'forced round still resets spacing window');
   await new Promise((r) => setTimeout(r, 250));
-  assert.strictEqual(gw.modelAttempts, settled);
+  assert.strictEqual(gw.modelAttempts, forced);
   config.warmupMinIntervalMs = orig;
 });
 

@@ -110,7 +110,7 @@ async function fetchModels(apiKey, provider, retryOpts) {
         // explicit `endpoint` field. Only models on the default chat path
         // are pickable in a chat app; providers without the field (APInex,
         // NIM) are untouched by this filter.
-        .filter((m) => !m.endpoint || m.endpoint === '/v1/chat/completions')
+        .filter((m) => !m.endpoint || m.endpoint === (provider.apiEndpoint || '/v1/chat/completions'))
         // T-ML64: NgodeAI marks models under maintenance with
         // status:'inactive' (400 model_maintenance on use, verified live).
         // They are temporary noise, not pickable options — drop them; the
@@ -329,9 +329,9 @@ let lastWarmupAt = 0;
  * (first TLS handshake through the tunnel) can outrun a short timeout —
  * each attempt gets a fresh budget, so a transient timeout heals instead
  * of logging a scary "gagal" line. Returns false when throttled out. */
-function warmUpGateways() {
+function warmUpGateways({ force = false } = {}) {
   const now = Date.now();
-  if (now - lastWarmupAt < config.warmupMinIntervalMs) return false;
+  if (!force && now - lastWarmupAt < config.warmupMinIntervalMs) return false;
   lastWarmupAt = now;
   for (const p of Object.values(config.providers)) {
     if (!p.baseUrl) continue;
@@ -587,13 +587,15 @@ async function route(req, res) {
       return sendJson(res, 400, { error: `body: ${e.message}` });
     }
     const servers = Array.isArray(body.servers) ? body.servers : [];
+    const previous = currentResolvServers();
     let nameservers;
     try { nameservers = writeResolvConf(servers); } catch (e) {
       log.err('srv', 'resolv.conf gagal ditulis:', e.message);
       return sendJson(res, 500, { error: e.message });
     }
     logLine(`resolv.conf diperbarui: ${nameservers.join(', ')}`);
-    if (WARMUP_ENABLED) warmUpGateways();
+    const dnsChanged = JSON.stringify(previous) !== JSON.stringify(nameservers);
+    if (WARMUP_ENABLED) warmUpGateways({ force: dnsChanged });
     return sendJson(res, 200, { ok: true, nameservers });
   }
 
