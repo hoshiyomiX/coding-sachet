@@ -84,6 +84,9 @@ fun SettingsScreen(onBack: () -> Unit, onLangChange: (String) -> Unit) {
     val serverLog by Graph.runtime.log.collectAsState()
 
     var provider by remember { mutableStateOf(Graph.prefs.active) }
+    var baseUrl by remember { mutableStateOf(Graph.prefs.customBaseUrl) }
+    val normalizedUrl = Providers.normalizeBaseUrl(baseUrl)
+    val endpointValid = provider.id != "custom" || normalizedUrl != null
     var key by remember { mutableStateOf(Graph.prefs.keyFor(provider.id)) }
     var keyNote by remember { mutableStateOf<String?>(null) }
     var checking by remember { mutableStateOf(false) }
@@ -132,12 +135,13 @@ fun SettingsScreen(onBack: () -> Unit, onLangChange: (String) -> Unit) {
 
             // ---- provider ----
             SectionTitle(s.providerSection)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Providers.ALL.forEach { p: Provider ->
                     FilterChip(
+                        enabled = !checking,
                         selected = provider.id == p.id,
                         onClick = {
-                            provider = p
+                            provider = Graph.prefs.resolveProvider(p.id)
                             Graph.prefs.provider = p.id
                             key = Graph.prefs.keyFor(p.id)
                             keyNote = null
@@ -153,10 +157,25 @@ fun SettingsScreen(onBack: () -> Unit, onLangChange: (String) -> Unit) {
             )
             Text(s.providerSwitchNote, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 
+            if (provider.id == "custom") {
+                OutlinedTextField(
+                    value = baseUrl,
+                    onValueChange = { baseUrl = it; keyNote = null },
+                    label = { Text(s.baseUrlLabel) },
+                    placeholder = { Text("https://example.com/v1") },
+                    enabled = !checking,
+                    singleLine = true,
+                    isError = baseUrl.isNotBlank() && normalizedUrl == null,
+                    supportingText = { if (normalizedUrl == null) Text(s.baseUrlInvalid) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
             // ---- api key ----
             SectionTitle(s.apiKeySection)
             OutlinedTextField(
                 value = key,
+                enabled = !checking,
                 onValueChange = { key = it.trim(); keyNote = null },
                 label = { Text("${s.apiKeyLabel} ${provider.label}") },
                 placeholder = { Text(provider.keyPrefix + "…") },
@@ -167,21 +186,27 @@ fun SettingsScreen(onBack: () -> Unit, onLangChange: (String) -> Unit) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = {
+                        if (provider.id == "custom") {
+                            Graph.verify.cancel("custom")
+                            Graph.prefs.customBaseUrl = normalizedUrl!!
+                            provider = Graph.prefs.active
+                        }
                         Graph.prefs.setKeyFor(provider.id, key)
                         keyNote = "OK"
                     },
-                    enabled = key.isNotBlank(),
+                    enabled = key.isNotBlank() && endpointValid && !checking,
                 ) { Text(s.save) }
                 TextButton(
                     onClick = {
                         checking = true
+                        val target = if (provider.id == "custom") provider.copy(baseUrl = normalizedUrl!!) else provider
                         scope.launch {
-                            val r = Graph.api.validateKey(key, provider)
+                            val r = Graph.api.validateKey(key, target)
                             checking = false
                             keyNote = if (r.isSuccess) s.keyOk else (s.apiKeyInvalid + " (" + r.exceptionOrNull()?.message + ")")
                         }
                     },
-                    enabled = key.isNotBlank() && !checking,
+                    enabled = key.isNotBlank() && endpointValid && !checking,
                 ) {
                     if (checking) CircularProgressIndicator(Modifier.width(16.dp), strokeWidth = 2.dp)
                     else Text(s.validateKey)

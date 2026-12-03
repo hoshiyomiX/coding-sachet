@@ -1,0 +1,46 @@
+'use strict';
+// Opt-in integration: REAL engine executable, local mock provider, no API key.
+// SACHET_OC_BIN=/path/to/opencode node scripts/smoke-opencode.js
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+if (!process.env.SACHET_OC_BIN) throw new Error('Set SACHET_OC_BIN to a real OpenCode executable');
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sachet-real-engine-'));
+process.env.SACHET_OC_STATE_DIR = path.join(dir, 'state');
+process.env.SACHET_WORKDIR = path.join(dir, 'work');
+fs.mkdirSync(process.env.SACHET_WORKDIR);
+const { startMockGateway } = require('../app/src/main/assets/server/test/mock-gateway');
+const { runOcChat, killServe, engineHealth } = require('../app/src/main/assets/server/oc-bridge');
+
+(async () => {
+  const gateway = await startMockGateway([
+    { kind: 'tools', calls: [{ id: 'smoke-tool', name: 'bash', args: { command: 'printf SACHET_TOOL_OK', description: 'Local engine smoke test' } }] },
+    { kind: 'text', text: 'SACHET_REPLY_OK' },
+  ]);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 90000);
+  try {
+    const health = await engineHealth();
+    assert.equal(health.ready, true, health.error);
+    const events = [];
+    const added = await runOcChat({
+      providerId: 'custom', providerBaseUrl: `http://127.0.0.1:${gateway.port}/v1`,
+      apiKey: 'sk-test-123', model: 'test-mini', conversationId: 'smoke',
+      messages: [{ role: 'user', content: 'Run printf SACHET_TOOL_OK with bash and report the result.' }],
+      workdir: process.env.SACHET_WORKDIR, signal: controller.signal, emit: (e) => events.push(e),
+    });
+    assert.ok(gateway.requests.length >= 2, 'engine must call the provider again after executing the tool');
+    assert.ok(gateway.requests[1].messages.some((m) => m.role === 'tool' &&
+      m.tool_call_id === 'smoke-tool' && JSON.stringify(m.content).includes('SACHET_TOOL_OK')),
+    'bash result must return as the matching tool response to the provider');
+    assert.ok(added.some((m) => m.role === 'assistant' && m.content.includes('SACHET_REPLY_OK')), 'provider reply must reach app messages');
+    assert.equal(events.at(-1).type, 'done');
+    console.log(JSON.stringify({ version: health.version, providerRequests: gateway.requests.length,
+      realToolExecution: true, replyReceived: true }));
+  } finally {
+    clearTimeout(timer);
+    await killServe();
+    await gateway.close();
+  }
+})().catch((e) => { console.error(e); process.exitCode = 1; });

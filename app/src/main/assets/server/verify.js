@@ -204,8 +204,8 @@ async function probeModel({ apiKey, provider, model, signal }) {
  *  real chats so a sweep can never starve the user's own messages.
  *  Events: {type:'start',total} → {type:'result',model,ok,free,ms,reason?}
  *  → {type:'done',ok,dead,unknown}. ok/free are null = cannot tell. */
-async function verifyModels({ apiKey, providerId, models, signal, emit }) {
-  const provider = providerById(providerId);
+async function verifyModels({ apiKey, providerId, providerBaseUrl, models, signal, emit }) {
+  const provider = providerById(providerId, providerBaseUrl);
   if (!provider) throw new Error(`Provider tidak dikenal: ${providerId}`);
   emit({ type: 'start', total: models.length });
 

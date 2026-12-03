@@ -21,7 +21,7 @@ const fs = require('fs');
 const path = require('path');
 const { config, providerById, HOME } = require('./config');
 const { verifyModels } = require('./verify');
-const { runOcChat, ocBundleAvailable, parseDualConfig: parseOcDualConfig } = require('./oc-bridge');
+const { runOcChat, ocBundleAvailable, engineHealth, parseDualConfig: parseOcDualConfig } = require('./oc-bridge');
 const { safePath, listDir, readFile, writeFile } = require('./tools');
 const { fetchWithRetry, fetchRetryTimeout, netErrorDetail } = require('./net');
 const log = require('./log');
@@ -334,6 +334,7 @@ function warmUpGateways() {
   if (now - lastWarmupAt < config.warmupMinIntervalMs) return false;
   lastWarmupAt = now;
   for (const p of Object.values(config.providers)) {
+    if (!p.baseUrl) continue;
     fetchRetryTimeout(p.baseUrl + '/models', {}, { timeoutMs: 20000, retries: 2, delays: [500, 1500] })
       // A 4xx here is FINE — the probe carries no auth header, so APInex's
       // edge answering 403 still proves DNS + TLS + reachability (the field
@@ -350,11 +351,15 @@ async function route(req, res) {
   const url = new URL(req.url, `http://${config.host}:${config.port}`);
 
   if (req.method === 'GET' && url.pathname === '/health') {
+    const engine = await engineHealth();
     return sendJson(res, 200, {
       ok: true, service: 'sachet-agent', version: config.version,
       node: process.version, workdir: config.workdir,
       engine: config.engine,
       ocBundle: ocBundleAvailable(),
+      chatReady: engine.ready,
+      engineVersion: engine.version || null,
+      engineError: engine.error || null,
       providers: Object.fromEntries(
         Object.entries(config.providers).map(([id, p]) => [id, p.baseUrl])
       ),
@@ -365,7 +370,7 @@ async function route(req, res) {
     const key = gatewayKey(req);
     if (!key) return sendJson(res, 401, { error: 'X-Sachet-Key hilang' });
     const providerId = gatewayProviderId(req);
-    const provider = providerById(providerId);
+    const provider = providerById(providerId, req.headers['x-sachet-base-url']);
     if (!provider) {
       log.wrn('srv', 'models: provider tidak dikenal', providerId);
       return sendJson(res, 400, { error: `Provider tidak dikenal: ${providerId}` });
@@ -392,7 +397,7 @@ async function route(req, res) {
     const key = gatewayKey(req);
     if (!key) return sendJson(res, 401, { error: 'X-Sachet-Key hilang' });
     const providerId = gatewayProviderId(req);
-    const provider = providerById(providerId);
+    const provider = providerById(providerId, req.headers['x-sachet-base-url']);
     if (!provider) {
       return sendJson(res, 400, { error: `Provider tidak dikenal: ${providerId}` });
     }
@@ -436,7 +441,7 @@ async function route(req, res) {
     const keepAlive = setInterval(() => { try { res.write(': ping\n\n'); } catch { /* ignore */ } }, 15000);
 
     const abort = new AbortController();
-    req.on('close', () => abort.abort());
+    res.on('close', () => abort.abort());
 
     try {
       // Engine oc adalah SATU-SATUNYA jalur chat.
@@ -448,6 +453,9 @@ async function route(req, res) {
       const added = await runOcChat({
         apiKey: key,
         providerId,
+        providerBaseUrl: provider.baseUrl,
+        conversationId: typeof body.sessionId === 'string' ? body.sessionId.slice(0, 128) : '',
+        systemPrompt: typeof body.systemPrompt === 'string' ? body.systemPrompt : '',
         model: (ocDual && ocDual.orchestrator) || body.model,
         executor: (ocDual && ocDual.executor) || null,
         messages: body.messages,
@@ -479,7 +487,7 @@ async function route(req, res) {
     const key = gatewayKey(req);
     if (!key) return sendJson(res, 401, { error: 'X-Sachet-Key hilang' });
     const providerId = gatewayProviderId(req);
-    const provider = providerById(providerId);
+    const provider = providerById(providerId, req.headers['x-sachet-base-url']);
     if (!provider) {
       return sendJson(res, 400, { error: `Provider tidak dikenal: ${providerId}` });
     }
@@ -511,10 +519,10 @@ async function route(req, res) {
     };
     const keepAlive = setInterval(() => { try { res.write(': ping\n\n'); } catch { /* ignore */ } }, 15000);
     const abort = new AbortController();
-    req.on('close', () => abort.abort());
+    res.on('close', () => abort.abort());
 
     try {
-      await verifyModels({ apiKey: key, providerId, models, signal: abort.signal, emit });
+      await verifyModels({ apiKey: key, providerId, providerBaseUrl: provider.baseUrl, models, signal: abort.signal, emit });
     } catch (e) {
       // A user cancel (sheet closed / cancel button) aborts the sweep — a
       // normal exit, not a failure; results collected so far stay valid.
@@ -535,7 +543,7 @@ async function route(req, res) {
     const key = gatewayKey(req);
     if (!key) return sendJson(res, 401, { error: 'X-Sachet-Key hilang' });
     const providerId = gatewayProviderId(req);
-    const provider = providerById(providerId);
+    const provider = providerById(providerId, req.headers['x-sachet-base-url']);
     if (!provider) {
       return sendJson(res, 400, { error: `Provider tidak dikenal: ${providerId}` });
     }

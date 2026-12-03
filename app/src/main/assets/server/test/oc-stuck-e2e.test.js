@@ -15,7 +15,7 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 
-function mockServe(handlers) {
+function mockServe(handlers, { schema, waitUnavailable = false, onWait } = {}) {
   const state = { events: [], listeners: new Set(), sid: null, interrupted: 0 };
   const srv = http.createServer((req, res) => {
     // SSE HARUS di-attach sinkron di level request, BUKAN di dalam
@@ -34,11 +34,12 @@ function mockServe(handlers) {
     req.on('data', (c) => { body += c; });
     req.on('end', () => {
       const url = req.url;
+      if (url === '/api/session/active') { res.writeHead(200); res.end('{"data":{}}'); return; }
       if (url === '/openapi.json') {
         // Default (2.4.2): endpoint /agent ADA → caps penuh. Test yang
         // mensimulasikan 1.19.6 mengganti listener ini (lihat test I).
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ openapi: '3.0.0', info: { version: '2.4.2' }, paths: { '/api/session/{id}/agent': {} } }));
+        res.end(JSON.stringify(schema || { openapi: '3.0.0', info: { version: '2.4.2' }, paths: { '/api/session/{id}/agent': {} } }));
         return;
       }
       if (url === '/api/config') {
@@ -52,8 +53,14 @@ function mockServe(handlers) {
         res.end(JSON.stringify({ data: { id: state.sid } }));
         return;
       }
-      const m = url.match(/^\/api\/session\/[^/]+\/(prompt|interrupt|model|agent)$/);
+      const m = url.match(/^\/api\/session\/[^/]+\/(prompt|interrupt|model|agent|wait)$/);
       if (m) {
+        state.requestSid = url.split('/')[3];
+        if (m[1] === 'wait') {
+          state.waits = (state.waits || 0) + 1;
+          if (onWait) { onWait(req, res); return; }
+          res.writeHead(waitUnavailable ? 503 : 204); res.end(); return;
+        }
         if (m[1] === 'interrupt') { state.interrupted++; res.writeHead(200); res.end(); return; }
         if (m[1] === 'model') { state.models = (state.models || 0) + 1; res.writeHead(204); res.end(); return; }
         if (m[1] === 'agent') { state.agents = (state.agents || 0) + 1; res.writeHead(204); res.end(); return; }
@@ -71,7 +78,7 @@ function mockServe(handlers) {
   return new Promise((resolve) => srv.listen(0, '127.0.0.1', () => resolve({ srv, emit, state, port: srv.address().port })));
 }
 
-async function runChat(port, { messages, executor, version } = {}) {
+async function runChat(port, { messages, executor, version, exercise } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-e2e-'));
   // "biner opencode" palsu: proxy HTTP yang meneruskan semua request ke mock
   // serve di `port` (bridge spawn proses ini dan memakai port dari --port).
@@ -85,11 +92,12 @@ async function runChat(port, { messages, executor, version } = {}) {
     '  res.writeHead(p.statusCode,p.headers);p.pipe(res);',
     '  p.on("close",()=>res.destroy());',
     ' });',
+    ' res.on("close",()=>r.destroy());',
     ' req.pipe(r);r.on("error",()=>{try{res.writeHead(502);}catch{}res.end();});',
     '}).listen(Number(listen),"127.0.0.1");',
   ].join('');
   const bin = path.join(dir, 'fake-oc.js');
-  fs.writeFileSync(bin, '#!/usr/bin/env node\n' + proxy);
+  fs.writeFileSync(bin, `#!${process.execPath}\n` + proxy);
   fs.chmodSync(bin, 0o755);
   process.env.SACHET_OC_BIN = bin; // lolos ocBundleAvailable + jadi child asli
   process.env.SACHET_OC_STATE_DIR = dir;
@@ -98,6 +106,19 @@ async function runChat(port, { messages, executor, version } = {}) {
   delete require.cache[require.resolve('../oc-bridge')];
   const oc = require('../oc-bridge');
   const { runOcChat } = oc;
+  if (exercise) {
+    const workdir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-wd-'));
+    const run = (overrides = {}) => runOcChat({
+      apiKey: 'k', providerId: 'ngodeai', model: 'm', workdir,
+      messages: [{ role: 'user', content: 'halo' }], emit: () => {}, ...overrides,
+    });
+    const switchVersion = async (nextVersion) => {
+      await oc.killServe();
+      fs.writeFileSync(bin, fs.readFileSync(bin, 'utf8').replace(/opencode v\d+\.\d+\.\d+/, `opencode v${nextVersion}`));
+    };
+    try { return await exercise({ run, dir, switchVersion }); }
+    finally { await oc.killServe(); }
+  }
   const events = [];
   // Wrapper setia pada kontrak server.js: throw dari bridge (stuck, dsb.)
   // dikonversi menjadi event `error` + `done` yang terlihat di app.
@@ -117,6 +138,238 @@ async function runChat(port, { messages, executor, version } = {}) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 describe('T-ML71 E2E flow', () => {
+  test('switching engine versions rebuilds the session with complete prior history', async () => {
+    const prompts = [];
+    const { srv, port, emit } = await mockServe((body, st, res) => {
+      const sid = st.requestSid;
+      prompts.push({ sid, text: body.prompt ? body.prompt.text : body.text });
+      res.writeHead(200); res.end();
+      setTimeout(() => {
+        emit({ type: 'session.text.delta', data: { sessionID: sid, assistantMessageID: sid, delta: 'stored answer' } });
+        emit({ type: 'session.step.ended', data: { sessionID: sid, assistantMessageID: sid, finish: 'stop' } });
+        emit({ type: 'session.execution.succeeded', data: { sessionID: sid } });
+      }, 40);
+    });
+    try {
+      await runChat(port, { exercise: async ({ run, switchVersion }) => {
+        const initial = [{ role: 'user', content: 'VERSION-HISTORY-MARKER' }];
+        const reply = await run({ conversationId: 'switch-engine', messages: initial });
+        await switchVersion('1.19.6');
+        await run({ conversationId: 'switch-engine', messages: [...initial, ...reply, { role: 'user', content: 'continue' }] });
+        assert.notEqual(prompts[0].sid, prompts[1].sid);
+        assert.match(prompts[1].text, /VERSION-HISTORY-MARKER/);
+        assert.match(prompts[1].text, /stored answer/);
+      } });
+    } finally { srv.close(); }
+  });
+
+  test('Stop cancels an outstanding legacy idle confirmation request', async () => {
+    let started, closed;
+    const waitStarted = new Promise((resolve) => { started = resolve; });
+    const waitClosed = new Promise((resolve) => { closed = resolve; });
+    const { srv, port, emit } = await mockServe((body, st, res) => {
+      const sid = st.requestSid;
+      res.writeHead(200); res.end();
+      setTimeout(() => emit({ type: 'session.next.step.ended', data: { sessionID: sid, assistantMessageID: 'reply', finish: 'stop' } }), 40);
+    }, {
+      schema: { paths: { '/api/session/{sessionID}/wait': {} } },
+      onWait: (req, res) => { res.on('close', closed); started(); },
+    });
+    try {
+      await runChat(port, { version: '1.19.6', exercise: async ({ run }) => {
+        const controller = new AbortController();
+        const running = assert.rejects(run({ signal: controller.signal }), /dibatalkan/);
+        await waitStarted;
+        controller.abort();
+        await Promise.all([running, waitClosed]);
+      } });
+    } finally { srv.close(); }
+  });
+
+  test('legacy prompt envelope and session.next events complete only after final step and idle confirmation', async () => {
+    const { srv, port, emit, state } = await mockServe((body, st, res) => {
+      assert.equal(typeof body.prompt.text, 'string');
+      const sid = st.requestSid;
+      res.writeHead(200); res.end();
+      setTimeout(() => {
+        emit({ type: 'session.next.step.ended', data: { sessionID: sid, assistantMessageID: 'tool-step', finish: 'tool-calls' } });
+      }, 40);
+      setTimeout(() => {
+        assert.equal(st.waits || 0, 0, 'tool step must not trigger completion');
+        emit({ type: 'session.next.text.delta', data: { sessionID: sid, assistantMessageID: 'reply', delta: 'legacy reply' } });
+        emit({ type: 'session.next.step.ended', data: { sessionID: sid, assistantMessageID: 'reply', finish: 'stop' } });
+      }, 100);
+    }, { waitUnavailable: true, schema: { paths: {
+      '/api/session/active': {},
+      '/api/session/{sessionID}/agent': {},
+      '/api/session/{sessionID}/wait': {},
+      '/api/session/{sessionID}/prompt': { post: { requestBody: { content: {
+        'application/json': { schema: { properties: { prompt: { type: 'object' } } } },
+      } } } },
+    } } });
+    try {
+      const result = await runChat(port, { version: '1.19.6' });
+      assert.equal(state.waits, 1);
+      assert.ok(result.added.some((m) => m.content === 'legacy reply'));
+      assert.equal(result.events.at(-1).type, 'done');
+      assert.ok(!result.events.some((e) => e.type === 'error'));
+    } finally { srv.close(); }
+  });
+
+  test('Stop releases the backend queue even when engine never sends a terminal event', async () => {
+    let started;
+    const promptStarted = new Promise((resolve) => { started = resolve; });
+    let prompts = 0;
+    const { srv, port, emit } = await mockServe((body, st, res) => {
+      const sid = st.requestSid;
+      prompts++;
+      res.writeHead(200); res.end();
+      if (prompts === 1) { started(); return; }
+      setTimeout(() => emit({ type: 'session.execution.succeeded', data: { sessionID: sid } }), 40);
+    });
+    try {
+      await runChat(port, { exercise: async ({ run }) => {
+        const controller = new AbortController();
+        const first = assert.rejects(run({ signal: controller.signal }), /dibatalkan/);
+        await promptStarted;
+        const second = run({ conversationId: 'after-stop' });
+        const start = Date.now();
+        controller.abort();
+        await Promise.all([first, second]);
+        assert.ok(Date.now() - start < 2500, 'Stop must free the queue without waiting for silence timeout');
+      } });
+      assert.equal(prompts, 2);
+    } finally { srv.close(); }
+  });
+
+  test('changed sampling options rewrite the engine configuration', async () => {
+    const { srv, port, emit } = await mockServe((body, st, res) => {
+      const sid = st.requestSid;
+      res.writeHead(200); res.end();
+      setTimeout(() => emit({ type: 'session.execution.succeeded', data: { sessionID: sid } }), 40);
+    });
+    try {
+      await runChat(port, { exercise: async ({ run, dir }) => {
+        await run({ options: { temperature: 0.2 } });
+        await run({ options: { temperature: 0.8 } });
+        const files = fs.readdirSync(dir).map((name) => path.join(dir, name, 'opencode', 'opencode.json')).filter(fs.existsSync);
+        assert.ok(files.some((file) => fs.readFileSync(file, 'utf8').includes('0.8')),
+          'the new temperature must reach the generated configuration');
+      } });
+    } finally { srv.close(); }
+  });
+
+  test('failed runs preserve output without retry and a replacement session receives prior history', async () => {
+    const prompts = [];
+    const { srv, port, emit } = await mockServe((body, st, res) => {
+      const sid = st.requestSid;
+      prompts.push(body.text);
+      const turn = prompts.length;
+      res.writeHead(200); res.end();
+      setTimeout(() => {
+        if (turn === 2) {
+          emit({ type: 'session.text.delta', data: { sessionID: sid, assistantMessageID: 'partial', delta: 'sebagian' } });
+          emit({ type: 'session.execution.failed', data: { sessionID: sid, message: 'upstream 502' } });
+        } else {
+          emit({ type: 'session.step.ended', data: { sessionID: sid, assistantMessageID: `a${turn}`, text: 'jawaban', finish: 'stop' } });
+          emit({ type: 'session.execution.succeeded', data: { sessionID: sid } });
+        }
+      }, 40);
+    });
+    try {
+      await runChat(port, { exercise: async ({ run }) => {
+        const initial = [{ role: 'user', content: 'HISTORY-MARKER-UNIQUE' }];
+        const first = await run({ conversationId: 'recover', messages: initial });
+        const history = [...initial, ...first, { role: 'user', content: 'tahap kedua' }];
+        const events = [];
+        await assert.rejects(run({ conversationId: 'recover', messages: history, emit: (e) => events.push(e) }), /upstream 502/);
+        assert.equal(prompts.length, 2, 'partial output must not be retried automatically');
+        assert.equal(events.filter((e) => e.type === 'text').length, 1);
+        await run({ conversationId: 'recover', messages: history });
+        assert.match(prompts[2], /HISTORY-MARKER-UNIQUE/);
+      } });
+    } finally { srv.close(); }
+  });
+
+  test('conversation IDs isolate identical chats and preserve each session across turns', async () => {
+    const seen = [];
+    const { srv, port, emit } = await mockServe((body, st, res) => {
+      const sid = st.requestSid;
+      seen.push(sid);
+      res.writeHead(200); res.end();
+      setTimeout(() => {
+        emit({ type: 'session.step.ended', data: { sessionID: sid, assistantMessageID: `a${seen.length}`, text: 'jawaban', finish: 'stop' } });
+        emit({ type: 'session.execution.succeeded', data: { sessionID: sid } });
+      }, 40);
+    });
+    try {
+      await runChat(port, { exercise: async ({ run }) => {
+        const first = await run({ conversationId: 'chat-a' });
+        await run({ conversationId: 'chat-b' });
+        await run({ conversationId: 'chat-a', messages: [
+          { role: 'user', content: 'halo' }, ...first, { role: 'user', content: 'lanjut' },
+        ] });
+      } });
+      assert.notEqual(seen[0], seen[1]);
+      assert.equal(seen[0], seen[2], 'chat A must resume its own engine session');
+    } finally { srv.close(); }
+  });
+
+  test('concurrent chats queue engine changes; cancelled queued chat never prompts', async () => {
+    let running = 0;
+    let peak = 0;
+    let prompts = 0;
+    const { srv, port, emit } = await mockServe((body, st, res) => {
+      const sid = st.requestSid;
+      prompts++;
+      peak = Math.max(peak, ++running);
+      res.writeHead(200); res.end();
+      setTimeout(() => {
+        running--;
+        emit({ type: 'session.step.ended', data: { sessionID: sid, assistantMessageID: `a${prompts}`, text: 'selesai', finish: 'stop' } });
+        emit({ type: 'session.execution.succeeded', data: { sessionID: sid } });
+      }, 150);
+    });
+    try {
+      await runChat(port, { exercise: async ({ run }) => {
+        const controller = new AbortController();
+        const first = run({ conversationId: 'one', model: 'one' });
+        const cancelled = run({ conversationId: 'cancel', signal: controller.signal });
+        const second = run({ conversationId: 'two', model: 'two' });
+        controller.abort();
+        const rejected = assert.rejects(cancelled, /dibatalkan/);
+        const results = await Promise.all([first, second, rejected]);
+        assert.equal(results[0][0].content, 'selesai');
+        assert.equal(results[1][0].content, 'selesai');
+      } });
+      assert.equal(peak, 1);
+      assert.equal(prompts, 2);
+    } finally { srv.close(); }
+  });
+
+  test('custom endpoint reaches engine config and scheme prompt reaches conversation', async () => {
+    let prompt = '';
+    const { srv, port, emit } = await mockServe((body, st, res) => {
+      const sid = st.requestSid;
+      prompt = body.text;
+      res.writeHead(200); res.end();
+      setTimeout(() => {
+        emit({ type: 'session.step.ended', data: { sessionID: sid, assistantMessageID: 'a1', text: 'ok', finish: 'stop' } });
+        emit({ type: 'session.execution.succeeded', data: { sessionID: sid } });
+      }, 40);
+    });
+    try {
+      await runChat(port, { exercise: async ({ run, dir }) => {
+        await run({ providerId: 'custom', providerBaseUrl: 'https://example.com/gateway/v1', systemPrompt: 'SCHEME-TEST-UNIQUE' });
+        const configs = fs.readdirSync(dir).map((name) => path.join(dir, name, 'opencode', 'opencode.json')).filter((p) => fs.existsSync(p));
+        assert.equal(configs.length, 1);
+        const config = JSON.parse(fs.readFileSync(configs[0], 'utf8'));
+        assert.equal(config.provider.sachet.options.baseURL, 'https://example.com/gateway/v1');
+      } });
+      assert.match(prompt, /SCHEME-TEST-UNIQUE/);
+    } finally { srv.close(); }
+  });
+
   test('A: flow normal — prompt→think→text→tool→toolend→message→done', async () => {
     const { srv, emit, state, port } = await mockServe((_, st, res) => {
       res.writeHead(200); res.end();

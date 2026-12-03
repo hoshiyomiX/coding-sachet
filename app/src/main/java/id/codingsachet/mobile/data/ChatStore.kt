@@ -52,8 +52,15 @@ data class Session(
     /** Gateway-reported tokens spent in THIS session (T-ML29 usage meter),
      *  accumulated from the per-round usage events. */
     var tokensUsed: Long = 0,
+    var partialAssistant: Msg? = null,
+    var revision: Long = 0,
 ) {
     fun wireHistory(): List<Msg> = messages.toList()
+
+    fun restorePartial() {
+        partialAssistant?.let { messages.add(it) }
+        partialAssistant = null
+    }
 }
 
 /**
@@ -79,15 +86,18 @@ class ChatStore(ctx: Context) {
     // tidak dijadwalkan — dua writeText bersamaan pada file yang sama
     // saling menimpa tengah-tulisan. Semua tulisan dilewatkan kunci ini.
     private val writeLock = Any()
+    private val deleted = mutableSetOf<String>()
+    private val savedRevisions = mutableMapOf<String, Long>()
     val sessions: List<Session> get() = index.values.sortedByDescending { it.created }
 
     init { reload() }
 
     fun reload() {
+        val existing = index.toMap()
         index.clear()
         dir.listFiles { f -> f.extension == "json" }?.forEach { f ->
             runCatching { json.decodeFromString<Session>(f.readText()) }
-                .onSuccess { index[it.id] = it }
+                .onSuccess { index[it.id] = existing[it.id] ?: it }
                 .onFailure { Logx.w("store", "sesi ${f.name} tidak terbaca: ${it.message?.take(100)}") }
         }
     }
@@ -118,16 +128,21 @@ class ChatStore(ctx: Context) {
         // di tengah tulis (LMK/OEM killer saat app di-background) meninggalkan
         // JSON terpotong → reload membuang seluruh sesi → "chat terhapus".
         synchronized(writeLock) {
+            if (s.id in deleted || s.revision < (savedRevisions[s.id] ?: -1)) return
             runCatching { writeSessionFile(dir, snapshotSession(s), json) }
+                .onSuccess { savedRevisions[s.id] = s.revision }
                 .onFailure { Logx.e("store", "gagal menyimpan sesi ${s.id}", it) }
         }
     }
 
     fun delete(s: Session) {
         index.remove(s.id)
-        File(dir, s.id + ".json").delete()
-        // Sisa tulis atomik yang belum sempat di-rename ikut dibuang.
-        File(dir, s.id + ".json.tmp").delete()
+        synchronized(writeLock) {
+            deleted.add(s.id)
+            savedRevisions.remove(s.id)
+            File(dir, s.id + ".json").delete()
+            File(dir, s.id + ".json.tmp").delete()
+        }
     }
 
     /** Keep a short, human title derived from the project name or the first

@@ -25,6 +25,10 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.concurrent.TimeUnit
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 
 /** Lifecycle of the local agent server: install → start → supervise → restart. */
 sealed class RuntimeState {
@@ -153,8 +157,8 @@ class RuntimeController(
             if (!paths.nodeBin.exists()) installNode()
 
             writeServerFiles()
-            installOpencode()
             ensureRuntimeLibs()
+            installOpencode()
             ensureGitBaseline()
             smokeTest()
 
@@ -176,7 +180,7 @@ class RuntimeController(
         dest: File,
         onProgress: (Long, Long) -> Unit,
     ): TarExtract.Result {
-        val len = runCatching { app.assets.openFd(name).length }.getOrDefault(-1L)
+        val len = runCatching { app.assets.openFd(name).use { it.length } }.getOrDefault(-1L)
         return app.assets.open(name).use { input ->
             TarExtract.extractStream(input, len, dest, onProgress)
         }
@@ -225,15 +229,12 @@ class RuntimeController(
         val missing = SERVER_FILES.filterNot { File(paths.serverDir, it).exists() }
         if (prefs.serverFilesVersion != BuildConfig.VERSION_CODE || missing.isNotEmpty()) {
             if (missing.isNotEmpty()) logLine("File server hilang, menulis ulang: ${missing.joinToString()}")
-            runCatching { writeServerFiles() }
-                .onFailure { logLine("Gagal memperbarui file server: ${it.message}") }
+            writeServerFiles()
             // Heal rootfses created by older app versions (e.g. 1.0.6 without libatomic).
-            runCatching { ensureRuntimeLibs() }
-                .onFailure { logLine("Gagal memperbarui runtime libs: ${it.message}") }
+            ensureRuntimeLibs()
         }
         // Engine OpenCode ikut di-heal tiap boot (murah, idempoten).
-        runCatching { ensureOpencode() }
-            .onFailure { logLine("Gagal memasang engine OpenCode: ${it.message}") }
+        ensureOpencode()
         // T-ML59: heal baseline git setiap boot (murah, idempoten) — rootfs
         // lama yang dibuat sebelum fix ini tetap dapat safe.directory.
         runCatching { ensureGitBaseline() }
@@ -285,10 +286,10 @@ class RuntimeController(
      *     kompatibilitas artefak vendor lama. */
     private fun opencodeAsset(target: String, ver: String): String? {
         val tree = ocTreeBin(target, ver)
-        if (runCatching { app.assets.openFd(tree).length }.getOrDefault(-1L) > 0L) return tree
+        if (runCatching { app.assets.open(tree).use { it.read() >= 0 } }.getOrDefault(false)) return tree
         for (ext in listOf("xz", "gz")) {
             val name = "opencode/opencode-$target-$ver.$ext"
-            if (runCatching { app.assets.openFd(name).length }.getOrDefault(-1L) > 0L) return name
+            if (runCatching { app.assets.open(name).use { it.read() >= 0 } }.getOrDefault(false)) return name
         }
         return null
     }
@@ -299,24 +300,42 @@ class RuntimeController(
      *  idempoten). */
     private fun seedOcTree(target: String, ver: String, bin: File): Boolean {
         val treeRel = ocTreeBin(target, ver)
-        if (bin.isFile) return true // sudah ada (mungkin custom) — jangan timpa
+        if (bin.isFile) {
+            validateEngineBinary(bin, target)
+            return true
+        }
         val asset = opencodeAsset(target, ver) ?: return false
         return runCatching {
-            bin.parentFile?.mkdirs()
+            val staging = File(paths.tmp, "oc-seed-$target-$ver")
+            staging.deleteRecursively()
+            staging.mkdirs()
+            val candidate = File(staging, "candidate")
             if (asset == treeRel) {
-                app.assets.open(asset).use { input -> bin.outputStream().use { input.copyTo(it) } }
+                app.assets.open(asset).use { input -> candidate.outputStream().use { input.copyTo(it) } }
             } else {
-                val staging = File(paths.tmp, "oc-seed-$ver")
-                staging.deleteRecursively()
-                extractAsset(asset, staging) { _, _ -> }
-                val extracted = staging.walkTopDown().firstOrNull { it.isFile && it.name == "opencode" }
+                val archive = File(staging, "engine.gz")
+                app.assets.open(asset).use { input -> archive.outputStream().use { input.copyTo(it) } }
+                val manifestName = "opencode/manifest-$target-$ver.json"
+                val manifestText = try {
+                    app.assets.open(manifestName).bufferedReader().use { it.readText() }
+                } catch (_: java.io.FileNotFoundException) { null } // legacy archives have no manifest
+                val manifest = manifestText?.let { Json.parseToJsonElement(it).jsonObject }
+                if (manifest != null) {
+                    check(manifest["version"]?.jsonPrimitive?.content == ver && manifest["target"]?.jsonPrimitive?.content == target)
+                    check(engineSha256(archive) == manifest["archiveSha256"]?.jsonPrimitive?.content) { "Checksum arsip OpenCode tidak cocok" }
+                }
+                val unpacked = File(staging, "unpacked")
+                archive.inputStream().use { TarExtract.extractStream(it, archive.length(), unpacked) { _, _ -> } }
+                val extracted = unpacked.walkTopDown().firstOrNull { it.isFile && it.name == "opencode" }
                     ?: error("arsip tanpa biner opencode")
-                extracted.copyTo(bin, overwrite = true)
-                staging.deleteRecursively()
+                validateEngineBinary(extracted, target, manifest?.get("binarySha256")?.jsonPrimitive?.content,
+                    manifest?.get("binarySize")?.jsonPrimitive?.long)
+                extracted.renameTo(candidate).also { check(it) }
             }
-            bin.setExecutable(true, false)
+            publishEngineBinary(candidate, bin, target)
+            staging.deleteRecursively()
             true
-        }.getOrDefault(false)
+        }.getOrElse { throw IllegalStateException("Gagal mengekstrak OpenCode $ver: ${it.message}", it) }
     }
 
     /** Extract the vendored opencode binary + guardrails-removed config into
@@ -324,18 +343,14 @@ class RuntimeController(
      *  SACHET_OC_VERSION). Idempotent; no-op pada ABI tak didukung.
      *  Biner yang sudah ada di tree TIDAK ditimpa (bisa diganti custom). */
     private suspend fun installOpencode() {
-        val target = opencodeTarget()
-        if (target == null) {
-            logLine("Engine OpenCode dilewati: ABI ${BuildConfig.GUEST_TRIPLET} tidak didukung opencode resmi")
-            return
-        }
+        val target = opencodeTarget() ?: error("Chat OpenCode memerlukan Android ARM64 atau x86_64; ABI ${BuildConfig.GUEST_TRIPLET} tidak didukung")
         val ver = ocVersion()
         val bin = paths.host(OC_GUEST_BIN)
-        val seeded = seedOcTree(target, ver, bin)
-        if (!seeded || !bin.isFile) {
-            logLine("Engine OpenCode dilewati: biner $target/$ver tidak ada di APK (assets/opencode/$target/$ver/opencode)")
-            return
-        }
+        val versionBin = paths.host("$OC_GUEST_DIR/$target/$ver/opencode")
+        check(seedOcTree(target, ver, versionBin)) { "Binary OpenCode $target/$ver tidak ada di APK; pasang APK lengkap" }
+        val previousMarker = paths.host(OC_GUEST_DIR).listFiles()?.firstOrNull { it.name.startsWith(".version-") }?.readText()?.trim()
+        if (!bin.isFile || previousMarker != "oc-$ver") publishEngineBinary(versionBin, bin, target)
+        validateEngineBinary(bin, target)
         bin.setExecutable(true, false)
         step("Memasang engine OpenCode", null)
         // Config 'Hapus Guardrails' (permission=allow) — lihat AUDIT-OPENCODE.md §9.
@@ -343,13 +358,14 @@ class RuntimeController(
         cfgDir.mkdirs()
         val cfgText = app.assets.open("opencode/opencode-config.json").bufferedReader().readText()
         File(cfgDir, "opencode.json").writeText(cfgText)
-        writeOcMarker()
         val det = detectOcVersion(bin)
+        check(det == ver) { "Versi OpenCode tidak sesuai: diminta $ver, terdeteksi ${det ?: "tidak bisa dijalankan"}" }
+        writeOcMarker()
         logLine("Engine OpenCode siap: $OC_GUEST_BIN (engine $ver, guardrails removed, $target, versi terdeteksi ${det ?: "?"})")
     }
 
     private suspend fun ensureOpencode() {
-        if (opencodeTarget() == null) return
+        val target = opencodeTarget() ?: error("ABI ini tidak mendukung engine chat OpenCode")
         val ver = ocVersion()
         val bin = paths.host(OC_GUEST_BIN)
         val cfg = paths.host("$OC_CONFIG_GUEST_DIR/opencode.json")
@@ -358,7 +374,10 @@ class RuntimeController(
         // yang sudah ada TIDAK ditimpa).
         val marker = paths.host("$OC_GUEST_DIR/.version-${BuildConfig.VERSION_CODE}")
         val markerOk = marker.isFile && marker.readText().trim() == "oc-$ver"
-        if (bin.isFile && cfg.isFile && markerOk) return
+        if (bin.isFile && cfg.isFile && markerOk) {
+            validateEngineBinary(bin, target)
+            return
+        }
         installOpencode()
     }
 
@@ -396,10 +415,10 @@ class RuntimeController(
     private suspend fun detectOcVersion(bin: File): String? {
         val out = StringBuilder()
         val code = runCatching {
-            runGuest(listOf(bin.absolutePath, "--version"), timeoutSec = 120) { out.appendLine(it) }
+            runGuest(listOf("/" + bin.relativeTo(paths.rootfs).invariantSeparatorsPath, "--version"), timeoutSec = 120) { out.appendLine(it) }
         }.getOrDefault(-1)
         if (code != 0) return null
-        return Regex("""opencode v(\d+\.\d+\.\d+)""").find(out.toString())?.groupValues?.get(1)
+        return Regex("""(?m)^(?:opencode\s+v?)?(\d+\.\d+\.\d+)\s*$""").find(out.toString())?.groupValues?.get(1)
     }
 
     private suspend fun smokeTest() {
@@ -428,11 +447,11 @@ class RuntimeController(
             val ocCode = runCatching {
                 runGuest(listOf(OC_GUEST_BIN, "--version"), timeoutSec = 120) { ocOut.appendLine(it) }
             }.getOrDefault(-1)
-            if (ocCode == 0 && ocOut.toString().contains("opencode v")) {
+            if (ocCode == 0) {
                 val ver = detectOcVersion(paths.host(OC_GUEST_BIN))
                 logLine("OpenCode: ${ocOut.trim()} (versi terdeteksi ${ver ?: "?"})")
             } else {
-                logLine("PERINGATAN OpenCode --version gagal (kode $ocCode) — engine oc mungkin tak jalan")
+                error("OpenCode --version gagal (kode $ocCode): ${ocOut.toString().takeLast(300)}")
             }
         }
     }
@@ -493,7 +512,10 @@ class RuntimeController(
                 if (waited > 0) logLine("Menunggu port bebas selama ${waited}ms")
             }
 
-            ensureServerFilesCurrent()
+            try { ensureServerFilesCurrent() } catch (e: Exception) {
+                state.value = RuntimeState.Crashed("Engine chat belum siap: ${e.message}")
+                return@withContext
+            }
 
             val rootMode = rootMode()
             if (rootMode) logLine("Mode root aktif: server berjalan sebagai root, /device terpasang")
@@ -528,6 +550,10 @@ class RuntimeController(
                 val deadline = System.currentTimeMillis() + 120_000
                 while (isActive && p.isAlive && System.currentTimeMillis() < deadline && version == null) {
                     version = api.health()
+                    if (version == null && api.engineError != null) {
+                        state.value = RuntimeState.Crashed("Engine chat belum siap: ${api.engineError}")
+                        return@withContext
+                    }
                     if (version == null) delay(300)
                 }
                 if (version != null) {
@@ -549,8 +575,8 @@ class RuntimeController(
                     while (isActive && p.isAlive) {
                         delay(15_000)
                         val ok = runCatching {
-                            kotlinx.coroutines.withTimeout(10_000) { api.health() }
-                        }.isSuccess
+                            kotlinx.coroutines.withTimeout(10_000) { api.health() != null }
+                        }.getOrDefault(false)
                         bad = if (ok) 0 else bad + 1
                         if (bad >= 3) {
                             logLine("Server berhenti menjawab — memulai ulang")

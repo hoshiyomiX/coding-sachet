@@ -9,12 +9,40 @@ import id.codingsachet.mobile.api.Providers
 class Prefs(ctx: Context) {
     private val sp: SharedPreferences = ctx.getSharedPreferences("sachet", Context.MODE_PRIVATE)
 
+    init {
+        val legacyProvider = sp.getString("ocProvider", "").orEmpty()
+        if (legacyProvider.isNotBlank() && !sp.contains("ocOrchestrator.$legacyProvider")) {
+            sp.edit()
+                .putString("ocOrchestrator.$legacyProvider", sp.getString("ocOrchestrator", ""))
+                .putString("ocExecutor.$legacyProvider", sp.getString("ocExecutor", ""))
+                .apply()
+        }
+    }
+
     /** The active provider: "ngodeai" (default), "apinex", "nvidia" or "seek". */
     var provider: String
         get() = sp.getString("provider", DEFAULT_PROVIDER) ?: DEFAULT_PROVIDER
         set(v) = sp.edit().putString("provider", v).apply()
 
-    val active: Provider get() = Providers.byId(provider)
+    fun resolveProvider(id: String): Provider = Providers.byId(id).let {
+        if (it.id == "custom") it.copy(baseUrl = customBaseUrl) else it
+    }
+
+    val active: Provider get() = resolveProvider(provider)
+
+    var customBaseUrl: String
+        get() = sp.getString("customBaseUrl", "") ?: ""
+        set(v) {
+            val normalized = requireNotNull(Providers.normalizeBaseUrl(v)) { "Invalid base URL" }
+            if (normalized != customBaseUrl) {
+                sp.edit().putString("customBaseUrl", normalized)
+                    .remove("model.custom").remove("status.custom")
+                    .putString("ocOrchestrator.custom", "")
+                    .putString("ocExecutor.custom", "").apply()
+                id.codingsachet.mobile.api.ModelStatus.clear("custom")
+                id.codingsachet.mobile.api.GatewayStatus.mark("custom", live = false)
+            }
+        }
 
     // ---- per-provider API keys ----
 
@@ -85,19 +113,22 @@ class Prefs(ctx: Context) {
     /** Model orchestrator (perencana + putaran tool) untuk engine oc.
      *  Blank = model chat aktif. */
     var ocOrchestrator: String
-        get() = sp.getString("ocOrchestrator", "") ?: ""
-        set(v) = sp.edit().putString("ocOrchestrator", v).apply()
+        get() = sp.getString("ocOrchestrator.$provider", null)
+            ?: if (sp.getString("ocProvider", "") == provider) sp.getString("ocOrchestrator", "") ?: "" else ""
+        set(v) = sp.edit().putString("ocOrchestrator.$provider", v).apply()
 
     /** Model executor (mengambil alih setelah putaran tool pertama) untuk
      *  engine oc. Blank = single model. */
     var ocExecutor: String
-        get() = sp.getString("ocExecutor", "") ?: ""
-        set(v) = sp.edit().putString("ocExecutor", v).apply()
+        get() = sp.getString("ocExecutor.$provider", null)
+            ?: if (sp.getString("ocProvider", "") == provider) sp.getString("ocExecutor", "") ?: "" else ""
+        set(v) = sp.edit().putString("ocExecutor.$provider", v).apply()
 
     /** Provider tempat kedua model di atas dipilih — oc hanya aktif bila
      *  sama dengan provider aktif (batas v1: satu provider per run). */
     var ocProvider: String
-        get() = sp.getString("ocProvider", "") ?: ""
+        get() = if (sp.contains("ocOrchestrator.$provider") || sp.contains("ocExecutor.$provider")) provider
+            else sp.getString("ocProvider", "") ?: ""
         set(v) = sp.edit().putString("ocProvider", v).apply()
 
     /** Migrasi paksa default oc (owner: "timpa semua") sudah berjalan — sekali

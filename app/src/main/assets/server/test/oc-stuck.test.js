@@ -18,6 +18,46 @@ const {
   OC_SYSTEM_PROMPT, OC_AGENTS, OC_AGENT_ORCH, OC_AGENT_EXEC, OC_ORCH_ROLE, OC_EXEC_ROLE, writeOpencodeConfig,
 } = _internals;
 
+test('recovery retains full message content, reasoning and tool results without duplicating latest user', () => {
+  const history = [
+    { role: 'user', content: 'x'.repeat(9000) + 'END-OF-LONG-MESSAGE' },
+    { role: 'assistant', content: 'response', thinking: 'REASONING-EVIDENCE', toolCalls: [{ id: 'tc', name: 'bash', args: { command: 'pwd' } }] },
+    { role: 'tool', toolCallId: 'tc', content: 'TOOL-EVIDENCE' },
+    { role: 'user', content: 'LATEST-USER-UNIQUE' },
+  ];
+  const prompt = _internals.promptFor(history, 0, true);
+  assert.ok(prompt.includes(history[0].content));
+  assert.match(prompt, /REASONING-EVIDENCE/);
+  assert.match(prompt, /TOOL-EVIDENCE/);
+  assert.equal(prompt.split('LATEST-USER-UNIQUE').length - 1, 1);
+});
+
+test('engine readiness rejects HTML and capabilities discover /doc with sessionID placeholders', async () => {
+  let healthy = true;
+  const server = require('node:http').createServer((req, res) => {
+    if (req.url === '/doc') return res.end(JSON.stringify({ paths: {
+      '/api/session/{sessionID}/agent': {},
+      '/api/session/{sessionID}/prompt': { post: { requestBody: { content: {
+        'application/json': { schema: { properties: { prompt: { type: 'object' } } } },
+      } } } },
+    } }));
+    if (req.url === '/api/health' && healthy) return res.end('{"healthy":true}');
+    res.end('<!doctype html><html>SPA</html>');
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  try {
+    const port = server.address().port;
+    assert.equal(await _internals.engineResponds(port, 'password'), true);
+    healthy = false;
+    assert.equal(await _internals.engineResponds(port, 'password'), false);
+    const caps = await _internals.detectCaps(port, 'password', '1.19.6');
+    assert.equal(caps.promptEnvelope, true);
+    assert.equal(caps.sessionAgent, true);
+    assert.equal(caps.todoFlag, false);
+    assert.notDeepEqual(_internals.engineStorageEnv('1.19.6'), _internals.engineStorageEnv('2.4.2'));
+  } finally { await new Promise((r) => server.close(r)); }
+});
+
 describe('T-ML71 silence budget', () => {
   test('anggaran diam tool lebih longgar daripada diam generasi', () => {
     assert.ok(TOOL_SILENCE_MS > SILENCE_MS, `${TOOL_SILENCE_MS} harus > ${SILENCE_MS}`);
@@ -61,6 +101,7 @@ describe('T-ML71 translate: pelacakan tool terbuka', () => {
 
   test('execution.interrupted (v2.4.2) = event terminal', () => {
     assert.ok(isTerminalEvent({ type: 'session.execution.interrupted', data: { sessionID: 's1' } }));
+    assert.ok(isTerminalEvent({ type: 'session.step.failed', data: { sessionID: 's1' } }));
   });
 
   test('step.ended memancarkan message + toolresult dan membuang hasil tanpa pemanggil', () => {

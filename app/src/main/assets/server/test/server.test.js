@@ -151,6 +151,8 @@ test('HTTP server: health, models proxy, chat SSE, file explorer', async (t) => 
   const h = await getJson(port, '/health');
   assert.strictEqual(h.status, 200);
   assert.strictEqual(h.body.ok, true);
+  assert.strictEqual(h.body.chatReady, false, 'a live Node server without OpenCode cannot report chat ready');
+  assert.match(h.body.engineError, /OpenCode/);
   assert.strictEqual(h.body.providers.apinex, `http://127.0.0.1:${gw.port}/v1`);
   assert.ok('nvidia' in h.body.providers);
 

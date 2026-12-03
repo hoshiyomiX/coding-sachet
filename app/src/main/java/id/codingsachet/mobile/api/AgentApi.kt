@@ -31,6 +31,8 @@ import java.util.concurrent.TimeUnit
 class AgentApi(private val port: () -> Int) {
 
     val json = Json { ignoreUnknownKeys = true }
+    @Volatile var engineError: String? = null
+        private set
 
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
@@ -65,7 +67,7 @@ class AgentApi(private val port: () -> Int) {
      * menjawab; kesalahan bukan karena koneksi).
      */
     suspend fun pingGateway(apiKey: String, providerId: String): Boolean = withContext(Dispatchers.IO) {
-        val provider = id.codingsachet.mobile.api.Providers.byId(providerId)
+        val provider = id.codingsachet.mobile.Graph.prefs.resolveProvider(providerId)
         try {
             val probeClient = client.newBuilder()
                 .connectTimeout(5, TimeUnit.SECONDS)
@@ -85,6 +87,7 @@ class AgentApi(private val port: () -> Int) {
 
     /** Returns the server version string, or null when it does not answer. */
     suspend fun health(): String? = withContext(Dispatchers.IO) {
+        engineError = null
         try {
             client.newCall(Request.Builder().url(baseUrl() + "/health").build()).execute().use { r ->
                 if (!r.isSuccessful) {
@@ -92,6 +95,11 @@ class AgentApi(private val port: () -> Int) {
                     return@withContext null
                 }
                 val o = json.parseToJsonElement(r.body.string()).jsonObject
+                engineError = if (o["chatReady"]?.jsonPrimitive?.content == "true") null
+                    else o["engineError"]?.jsonPrimitive?.content ?: "Engine chat OpenCode belum siap"
+                check(o["chatReady"]?.jsonPrimitive?.content == "true") {
+                    engineError.orEmpty()
+                }
                 o["version"]?.jsonPrimitive?.content
             }
         } catch (e: Exception) {
@@ -140,6 +148,7 @@ class AgentApi(private val port: () -> Int) {
             .url(baseUrl() + "/api/models")
             .header("X-Sachet-Key", apiKey)
             .header("X-Sachet-Provider", provider.id)
+            .header("X-Sachet-Base-Url", provider.baseUrl)
             .build()
         slowClient.newCall(req).execute().use { r ->
             val body = r.body.string()
@@ -349,11 +358,13 @@ class AgentApi(private val port: () -> Int) {
         systemPrompt: String?,
         options: JsonObject? = null,
         workdir: String? = null,
+        sessionId: String? = null,
         onEvent: (JsonObject) -> Unit,
         onError: (String, ErrorKind) -> Unit,
         onClosed: () -> Unit,
     ): Call {
         val body = kotlinx.serialization.json.buildJsonObject {
+            if (sessionId != null) put("sessionId", JsonPrimitive(sessionId))
             put("model", JsonPrimitive(model))
             put("messages", json.encodeToJsonElement(messages))
             if (!systemPrompt.isNullOrBlank()) put("systemPrompt", JsonPrimitive(systemPrompt))
@@ -370,6 +381,7 @@ class AgentApi(private val port: () -> Int) {
             .url(baseUrl() + "/api/chat")
             .header("X-Sachet-Key", apiKey)
             .header("X-Sachet-Provider", provider.id)
+            .header("X-Sachet-Base-Url", provider.baseUrl)
             .post(wire.toRequestBody("application/json".toMediaType()))
             .build()
 
@@ -396,15 +408,7 @@ class AgentApi(private val port: () -> Int) {
                     }
                     try {
                         val reader = it.body.byteStream().bufferedReader()
-                        while (true) {
-                            val line = reader.readLine() ?: break
-                            if (call.isCanceled()) break
-                            if (!line.startsWith("data:")) continue
-                            val payload = line.removePrefix("data:").trim()
-                            if (payload.isEmpty()) continue
-                            runCatching { json.parseToJsonElement(payload).jsonObject }
-                                .onSuccess { ev -> onEvent(ev) }
-                        }
+                        consumeSseEvents(reader, { call.isCanceled() }, onEvent)
                     } catch (e: Exception) {
                         if (!call.isCanceled()) {
                             Logx.e("api", "chat stream putus saat membaca (${e.javaClass.simpleName}: ${e.message?.take(120)})")
@@ -449,6 +453,7 @@ class AgentApi(private val port: () -> Int) {
         val wire = json.encodeToString(kotlinx.serialization.json.JsonElement.serializer(), body)
         val req = Request.Builder()
             .url(baseUrl() + "/api/verify-models")
+            .header("X-Sachet-Base-Url", provider.baseUrl)
             .header("X-Sachet-Key", apiKey)
             .header("X-Sachet-Provider", provider.id)
             .post(wire.toRequestBody("application/json".toMediaType()))
@@ -477,15 +482,7 @@ class AgentApi(private val port: () -> Int) {
                     }
                     try {
                         val reader = it.body.byteStream().bufferedReader()
-                        while (true) {
-                            val line = reader.readLine() ?: break
-                            if (call.isCanceled()) break
-                            if (!line.startsWith("data:")) continue
-                            val payload = line.removePrefix("data:").trim()
-                            if (payload.isEmpty()) continue
-                            runCatching { json.parseToJsonElement(payload).jsonObject }
-                                .onSuccess { ev -> onEvent(ev) }
-                        }
+                        consumeSseEvents(reader, { call.isCanceled() }, onEvent)
                     } catch (e: Exception) {
                         if (!call.isCanceled()) {
                             Logx.w("api", "verify stream putus saat membaca (${e.javaClass.simpleName}: ${e.message?.take(120)})")

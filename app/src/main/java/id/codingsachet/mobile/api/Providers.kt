@@ -1,6 +1,7 @@
 package id.codingsachet.mobile.api
 
 import id.codingsachet.mobile.BuildConfig
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /**
  * The gateways this app talks to. Both are OpenAI-compatible, so the agent
@@ -108,7 +109,26 @@ object Providers {
         supportsQuota = true,
     )
 
-    val ALL = listOf(APINEX, NVIDIA, SEEK, NGODEAI)
+    val XINGCHI = Provider(
+        id = "xingchi", label = "XingChi", baseUrl = "https://api.xingchiapi.com/v1",
+        keyPrefix = "", docsUrl = "https://api.xingchiapi.com", defaultModel = "",
+        freeModelPrefix = null, validateViaChat = false, supportsQuota = false,
+    )
+
+    val CUSTOM = Provider(
+        id = "custom", label = "Custom", baseUrl = "", keyPrefix = "", docsUrl = "",
+        defaultModel = "", freeModelPrefix = null, validateViaChat = false, supportsQuota = false,
+    )
+
+    val ALL = listOf(APINEX, NVIDIA, SEEK, NGODEAI, XINGCHI, CUSTOM)
+
+    /** Preserve gateway path prefixes; never silently add another /v1. */
+    fun normalizeBaseUrl(raw: String): String? {
+        val url = raw.trim().toHttpUrlOrNull() ?: return null
+        if (url.username.isNotEmpty() || url.password.isNotEmpty() ||
+            url.query != null || url.fragment != null) return null
+        return url.toString().trimEnd('/')
+    }
 
     fun byId(id: String?): Provider = ALL.firstOrNull { it.id == id } ?: APINEX
 }

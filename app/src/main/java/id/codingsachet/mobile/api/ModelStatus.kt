@@ -154,6 +154,12 @@ object ModelStatus {
         return provider.freeModelPrefix == null && e?.state != State.DEAD
     }
 
+    fun clear(providerId: String) {
+        store.remove(providerId)
+        sweptAtMap.remove(providerId)
+        notifyChanged(providerId)
+    }
+
     /** Record one sweep result and wake the listeners. */
     fun apply(providerId: String, model: String, state: State, free: Boolean?, tier: Tier? = null, now: Long = System.currentTimeMillis()): Entry {
         val e = Entry(state, free, tier, now)
@@ -283,6 +289,7 @@ class ModelVerify(
     private class Sweep(val call: Call, val total: AtomicInteger, val results: AtomicInteger)
 
     private val sweeps = ConcurrentHashMap<String, Sweep>()
+    private val generations = ConcurrentHashMap<String, Any>()
 
     fun isRunning(providerId: String): Boolean = sweeps.containsKey(providerId)
 
@@ -292,7 +299,9 @@ class ModelVerify(
 
     /** Stop a running sweep (cancel button / provider switch). Partial
      *  results stay in the store — they were really measured. */
+    @Synchronized
     fun cancel(providerId: String) {
+        generations.remove(providerId)
         sweeps.remove(providerId)?.call?.cancel()
     }
 
@@ -302,6 +311,7 @@ class ModelVerify(
      * still fresh. The model list should be the list the picker displays,
      * in gateway order — [ModelStatus.orderForSweep] warm-starts it.
      */
+    @Synchronized
     fun ensure(provider: Provider, apiKey: String, models: List<String>, current: String?, force: Boolean = false) {
         if (models.isEmpty() || isRunning(provider.id)) return
         if (!force && ModelStatus.isFresh(provider.id)) return
@@ -309,67 +319,77 @@ class ModelVerify(
         val results = AtomicInteger(0)
         val total = AtomicInteger(ordered.size)
         val finished = AtomicBoolean(false)
+        val generation = Any()
+        generations[provider.id] = generation
         Logx.i("api", "verifikasi model live ${provider.label}: ${ordered.size} model")
         val call = api.verifyModelsStream(
             apiKey = apiKey,
             provider = provider,
             models = ordered,
-            onEvent = { ev ->
-                when ((ev["type"] as? JsonPrimitive)?.content) {
-                    "start" -> {
-                        (ev["total"] as? JsonPrimitive)?.content?.toIntOrNull()?.let { total.set(it) }
-                        ModelStatus.notifyChanged(provider.id)
-                    }
-                    "result" -> {
-                        val model = (ev["model"] as? JsonPrimitive)?.content
-                        if (model != null) {
-                            val ok = when ((ev["ok"] as? JsonPrimitive)?.content) {
-                                "true" -> ModelStatus.State.OK
-                                "false" -> ModelStatus.State.DEAD
-                                else -> ModelStatus.State.UNKNOWN
-                            }
-                            val free = when ((ev["free"] as? JsonPrimitive)?.content) {
-                                "true" -> true
-                                "false" -> false
-                                else -> null
-                            }
-                            val tier = when ((ev["tier"] as? JsonPrimitive)?.content) {
-                                "free" -> ModelStatus.Tier.FREE
-                                "subscription" -> ModelStatus.Tier.SUBSCRIPTION
-                                "topup" -> ModelStatus.Tier.TOPUP
-                                else -> null
-                            }
-                            ModelStatus.apply(provider.id, model, ok, free, tier)
-                            if (results.incrementAndGet() % 10 == 0) persist(provider.id)
-                        }
-                    }
-                    "done" -> {
-                        // T-ML50: only a GENUINE completion marks the
-                        // provider fresh. The server sends done WITH counts
-                        // ({ok,dead,unknown}) on success but a BARE done
-                        // after an error/cancel abort — the bare one must
-                        // not set the completion marker, or the partial
-                        // store would block re-sweeps for 12h again.
-                        val complete = ev.containsKey("ok")
-                        if (complete) ModelStatus.markSwept(provider.id)
-                        persist(provider.id)
-                        ModelStatus.notifyChanged(provider.id)
-                    }
+            onEvent = event@{ ev ->
+                synchronized(this@ModelVerify) {
+                    if (generations[provider.id] !== generation) return@event
+                    applyEvent(provider.id, ev, total, results)
                 }
             },
-            onError = { msg ->
-                Logx.w("api", "verifikasi model ${provider.label}: ${msg?.take(120) ?: "gagal"}")
-                ModelStatus.notifyChanged(provider.id)
+            onError = error@{ msg ->
+                synchronized(this@ModelVerify) {
+                    if (generations[provider.id] !== generation) return@error
+                    Logx.w("api", "verifikasi model ${provider.label}: ${msg?.take(120) ?: "gagal"}")
+                    ModelStatus.notifyChanged(provider.id)
+                }
             },
-            onClosed = {
-                finished.set(true)
-                sweeps.remove(provider.id)
-                persist(provider.id)
-                ModelStatus.notifyChanged(provider.id)
+            onClosed = closed@{
+                synchronized(this@ModelVerify) {
+                    finished.set(true)
+                    if (!generations.remove(provider.id, generation)) return@closed
+                    sweeps.remove(provider.id)
+                    persist(provider.id)
+                    ModelStatus.notifyChanged(provider.id)
+                }
             },
         )
         // The APInex catalogue sweep can finish before verifyModelsStream
         // even returns — only register when it is still alive.
-        if (!finished.get()) sweeps[provider.id] = Sweep(call, total, results)
+        if (!finished.get() && generations[provider.id] === generation) sweeps[provider.id] = Sweep(call, total, results)
+    }
+
+    private fun applyEvent(providerId: String, ev: JsonObject, total: AtomicInteger, results: AtomicInteger) {
+        when ((ev["type"] as? JsonPrimitive)?.content) {
+            "start" -> {
+                (ev["total"] as? JsonPrimitive)?.content?.toIntOrNull()?.let { total.set(it) }
+                ModelStatus.notifyChanged(providerId)
+            }
+            "result" -> {
+                val model = (ev["model"] as? JsonPrimitive)?.content
+                if (model != null) {
+                    val ok = when ((ev["ok"] as? JsonPrimitive)?.content) {
+                        "true" -> ModelStatus.State.OK
+                        "false" -> ModelStatus.State.DEAD
+                        else -> ModelStatus.State.UNKNOWN
+                    }
+                    val free = when ((ev["free"] as? JsonPrimitive)?.content) {
+                        "true" -> true
+                        "false" -> false
+                        else -> null
+                    }
+                    val tier = when ((ev["tier"] as? JsonPrimitive)?.content) {
+                        "free" -> ModelStatus.Tier.FREE
+                        "subscription" -> ModelStatus.Tier.SUBSCRIPTION
+                        "topup" -> ModelStatus.Tier.TOPUP
+                        else -> null
+                    }
+                    ModelStatus.apply(providerId, model, ok, free, tier)
+                    if (results.incrementAndGet() % 10 == 0) persist(providerId)
+                }
+            }
+            "done" -> {
+                // Only a complete sweep marks results fresh; error/cancel
+                // emits a bare done without counts and must allow a retry.
+                if (ev.containsKey("ok")) ModelStatus.markSwept(providerId)
+                persist(providerId)
+                ModelStatus.notifyChanged(providerId)
+            }
+        }
     }
 }

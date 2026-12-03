@@ -1,6 +1,7 @@
 package id.codingsachet.mobile
 
 import id.codingsachet.mobile.api.GatewayStatus
+import id.codingsachet.mobile.api.consumeSseEvents
 import id.codingsachet.mobile.api.ModelStatus
 import kotlinx.coroutines.runBlocking
 import id.codingsachet.mobile.api.Providers
@@ -49,6 +50,45 @@ import org.junit.Test
  */
 class CodingSachetUnitTest {
 
+    @Test
+    fun sseFramesHandleMultilineDataAndStopAtCancellation() {
+        val events = mutableListOf<JsonObject>()
+        val input = "\uFEFF: ping\r\ndata: {\"type\":\"text\",\r\ndata: \"delta\":\"hai 🌙\"}\r\n\r\ndata: {\"type\":\"done\"}\r\n\r\n"
+        consumeSseEvents(input.reader().buffered(), { false }, { events.add(it) })
+        assertEquals(2, events.size)
+        assertEquals("hai 🌙", (events[0]["delta"] as kotlinx.serialization.json.JsonPrimitive).content)
+        var cancelled = false
+        events.clear()
+        consumeSseEvents(input.reader().buffered(), { cancelled }) { events.add(it); cancelled = true }
+        assertEquals(1, events.size)
+    }
+
+    @Test
+    fun malformedSseIsReportedInsteadOfSilentlyDroppingConversationEvents() {
+        var failure: Exception? = null
+        try {
+            consumeSseEvents("data: {broken}\n\n".reader().buffered(), { false }, {})
+        } catch (e: java.io.IOException) { failure = e }
+        assertNotNull(failure)
+        assertEquals("Invalid SSE event", failure?.message)
+    }
+
+    @Test
+    fun interruptedDraftSurvivesSerializationAndRestoresExactlyOnce() {
+        val original = Session("draft-test", "Test", 0, "model-a",
+            messages = mutableListOf(Msg("user", "kerjakan")),
+            partialAssistant = Msg("assistant", "jawaban sebagian", thinking = "analisis", model = "model-a"))
+        val encoded = Json.encodeToString(Session.serializer(), snapshotSession(original))
+        val restored = Json.decodeFromString<Session>(encoded)
+        assertEquals(1, restored.wireHistory().size)
+        restored.restorePartial()
+        restored.restorePartial()
+        assertEquals(2, restored.messages.size)
+        assertEquals("jawaban sebagian", restored.messages.last().content)
+        assertEquals("analisis", restored.messages.last().thinking)
+        assertNull(restored.partialAssistant)
+    }
+
     // ---------- Providers: static metadata only (owner order T-ML26) ----------
 
     @Test
@@ -78,12 +118,24 @@ class CodingSachetUnitTest {
 
     @Test
     fun providersHaveDistinctIdsAndValidUrls() {
-        assertEquals(4, Providers.ALL.size)
-        assertEquals(4, Providers.ALL.map { it.id }.toSet().size)
-        Providers.ALL.forEach { p ->
+        assertEquals(6, Providers.ALL.size)
+        assertEquals(6, Providers.ALL.map { it.id }.toSet().size)
+        Providers.ALL.filter { it.id != "custom" }.forEach { p ->
             assertTrue("baseUrl ${p.baseUrl} harus https", p.baseUrl.startsWith("https://"))
             assertTrue("docsUrl ${p.docsUrl} harus https", p.docsUrl.startsWith("https://"))
         }
+    }
+
+    @Test
+    fun customUrlsPreservePathAndRejectCredentials() {
+        assertEquals("https://example.com/gateway/v1", Providers.normalizeBaseUrl(" https://example.com/gateway/v1/// "))
+        assertEquals("http://127.0.0.1:8000/v1", Providers.normalizeBaseUrl("http://127.0.0.1:8000/v1"))
+        for (url in listOf("", "example.com/v1", "ftp://example.com", "https://user:secret@example.com/v1", "https://example.com/v1?key=secret", "https://example.com/#fragment")) {
+            assertNull(url, Providers.normalizeBaseUrl(url))
+        }
+        assertEquals(listOf("ngodeai", "xingchi", "custom"), Providers.ALL.takeLast(3).map { it.id })
+        assertFalse(Providers.XINGCHI.supportsQuota)
+        assertEquals("", Providers.XINGCHI.defaultModel)
     }
 
     @Test

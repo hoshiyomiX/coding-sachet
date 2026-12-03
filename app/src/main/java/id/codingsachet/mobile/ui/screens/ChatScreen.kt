@@ -1074,6 +1074,10 @@ private fun LiveBubble(l: LiveTurn, onResume: () -> Unit = {}) {
         // T-ML69 #1: chip model yang sedang menulis stream ini — berganti
         // sendiri saat executor mengambil alih (event 'model').
         ModelTag(l.model, l.modelRole)
+        if (l.queued) {
+            Text(s.chatQueued, style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         // Rate-limit wait hint (client-side 15 RPM cap / 429 backoff).
         l.waiting?.let {
             Text(

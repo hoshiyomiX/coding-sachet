@@ -13,6 +13,30 @@ val keystoreProps = Properties().apply {
     if (f.isFile) f.inputStream().use { load(it) }
 }
 
+val engineAbi = (project.findProperty("abi") as String?) ?: "arm64-v8a"
+val engineAssets = layout.buildDirectory.dir("generated/opencodeAssets/$engineAbi")
+val verifyEngineAssets = tasks.register("verifyEngineAssets") {
+    doLast {
+        val target = when (engineAbi) {
+            "arm64-v8a" -> "linux-arm64"
+            "x86_64" -> "linux-x64"
+            else -> error("OpenCode chat does not support ABI $engineAbi")
+        }
+        for (version in listOf("2.4.2", "1.19.6")) {
+            for (name in listOf("opencode-$target-$version.gz", "manifest-$target-$version.json")) {
+                val asset = engineAssets.get().file("opencode/$name").asFile
+                check(asset.isFile && asset.length() > 0) {
+                    "Missing OpenCode asset $name. Run OC_VERSION=$version SACHET_OC_SKIP_SMOKE=1 bash scripts/vendor-opencode.sh $engineAbi"
+                }
+            }
+        }
+    }
+}
+
+tasks.configureEach {
+    if (name.startsWith("merge") && name.endsWith("Assets")) dependsOn(verifyEngineAssets)
+}
+
 android {
     namespace = "id.codingsachet.mobile"
     compileSdk = 37
@@ -70,11 +94,14 @@ android {
 
     buildFeatures { compose = true; buildConfig = true }
 
+    sourceSets.getByName("main").assets.srcDir(engineAssets.get().asFile)
+
     androidResources {
         // The bundled environment archives (assets/env/*.tar.xz) are already
         // xz-compressed: storing them uncompressed in the APK avoids double
         // compression and lets AssetManager.openFd() report their length.
         noCompress += "xz"
+        noCompress += "gz"
         // T-ML47: the node --test suite under assets/server/test/ runs in CI
         // only — it must never ship inside the APK (~86 KB of JS). Appended
         // to the AGP default pattern; <dir>test prunes any directory named

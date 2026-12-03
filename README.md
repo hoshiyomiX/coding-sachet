@@ -1,17 +1,23 @@
 # Coding Sachet
 
-Asisten **AI coding agent di Android** — lingkungan Ubuntu 24.04 berjalan tanpa root lewat **proot**, dengan **agent server Node.js** buatan sendiri yang terhubung ke **dua penyedia AI pilihan** (keduanya OpenAI-compatible):
+Asisten **AI coding agent di Android** — lingkungan Ubuntu 24.04 berjalan tanpa root lewat **proot**, dengan **agent server Node.js** yang menjalankan OpenCode dan terhubung ke penyedia OpenAI-compatible:
 
 - **APInex** — `https://api.apinex.bond/v1` ([apinex.bond](https://apinex.bond))
 - **NVIDIA NIM** — `https://integrate.api.nvidia.com/v1` ([build.nvidia.com](https://build.nvidia.com))
+- **100milionseek** — `https://100milionseek.top/v1`
+- **NgodeAI** — `https://llm.ngodeai.net/v1`
+- **XingChi** — `https://api.xingchiapi.com/v1`
+- **Custom** — Base URL dan API key sendiri, di onboarding atau Pengaturan
 
 Lingkungan (rootfs Ubuntu + Node.js) **dibundel di dalam APK** dengan kompresi ultra (xz) — first-run **tanpa unduhan apa pun**.
 
 ## Fitur
 
-- **Dua penyedia AI**: APInex & NVIDIA NIM — key dan model disimpan terpisah per penyedia, ganti kapan saja dari Pengaturan
+- **Pilihan penyedia AI**: key dan model, termasuk orchestrator/executor, disimpan terpisah per penyedia. XingChi muncul setelah NgodeAI; daftar model diambil dari gateway. XingChi/Custom tidak diasumsikan gratis atau memiliki API kuota.
+- **Custom OpenAI-compatible**: isi Base URL lengkap, misalnya `https://gateway.example/api/v1`, dan API key. Path dipertahankan tanpa menambahkan `/v1`; kredensial dalam URL, query, dan fragmen ditolak. Mengubah endpoint menghapus pilihan model dan status verifikasi Custom sebelumnya.
+- **Percakapan terpisah**: setiap chat memakai identitas sesi engine sendiri. Chat bersamaan mengantre; Stop membatalkan giliran tanpa retry otomatis. Teks parsial disimpan berkala dan dipertahankan saat koneksi terputus.
 - **Environment in-APK**: Ubuntu 24.04.5 + Node.js dikompres `xz -9e` — dibongkar sekali ke penyimpanan aplikasi, tanpa unduhan berulang
-- **Split ABI**: satu APK per arsitektur (arm64-v8a, armeabi-v7a, x86_64) — pasang yang cocok dengan perangkatmu
+- **Split ABI**: satu APK per arsitektur (arm64-v8a, x86_64) — pasang yang cocok dengan perangkatmu. Android ARM 32-bit tidak didukung oleh engine OpenCode.
 - **Chat + agent coding**: streaming SSE, thinking/reasoning, *tool calling* multi-putaran — ganti model/penyedia di tengah sesi aman (riwayat lintas model di-*healing* otomatis: id tool-call disintesis, putaran terhenti dilipat rapi)
 - **Dua tab per sesi chat**: **Prompt** (percakapan + composer) dan **Project tree** — pohon folder proyek yang bisa dibentangkan per folder; ketuk file untuk pratinjau, muat ulang otomatis setiap giliran selesai
 - **Satu proyek per folder**: setiap chat baru dimulai dari popup nama proyek — foldernya `<folder kerja>/nama-proyek` di path default (`/sdcard/coding-sachet`), dibuat otomatis, dan tool `bash` agent berjalan di dalamnya (workdir per-request di body `/api/chat`); sesi lama tanpa proyek tetap memakai workdir utama
@@ -35,7 +41,6 @@ Ambil APK dari [Releases](https://github.com/hoshiyomiX/coding-sachet/releases) 
 | Aset | Perangkat | Node di dalam APK |
 |---|---|---|
 | `*-arm64-v8a.apk` | HP modern (praktis semua saat ini) | v26.13.0 |
-| `*-armeabi-v7a.apk` | HP 32-bit lama | v22.20.0 |
 | `*-x86_64.apk` | Emulator / Chromebook | v26.13.0 |
 
 - Android 8.0+ (minSdk 26)
@@ -54,13 +59,13 @@ APK (Compose UI, Kotlin)
  └─ RuntimeController: ekstrak env dari APK (dekoder xz pure-Java) → proot → watchdog
 GUEST (proot Ubuntu): node /opt/sachet/server.js  ↔  127.0.0.1:8765
 APP ↔ server lokal: /api/chat (SSE; body.workdir = folder proyek sesi), /api/models, /api/fs*   (header X-Sachet-Key + X-Sachet-Provider)
-SERVER ↔ GATEWAY: api.apinex.bond/v1  atau  integrate.api.nvidia.com/v1 (OpenAI-compatible, function calling)
+SERVER ↔ OpenCode ↔ GATEWAY: penyedia terpilih (OpenAI-compatible, function calling)
 ```
 
 - Satu build pass per ABI di CI: rootfs + node tarball yang sesuai arsitektur diisi ke nama aset yang sama, lalu Gradle memaketkan jniLibs ABI itu saja (`-Pabi`). `versionCode = run_number × 10 + indeks ABI` (arm64=1, armv7=2, x64=3).
 - Server lokal hanya mendengarkan `127.0.0.1`; API key dikirim via header `X-Sachet-Key` dan tidak pernah meninggalkan perangkat selain ke penyedia yang dipilih.
 - Per penyedia: base URL, hint batas laju 429, `max_tokens` (NIM memintanya eksplisit; APInex memakai default gateway). Default model NIM `nvidia/nemotron-3.5-bolt-e4b`; model EOL dijawab 410 oleh NIM dengan pesan jelas.
-- Daftar model: utamanya via server lokal (cache 5 menit per penyedia+key); bila jalur jaringan guest lambat/gangguan, app **fallback langsung ke penyedia** — jalur yang sama dengan validasi key. Chat selalu via guest (butuh eksekusi tool).
+- Daftar model: utamanya via server lokal (cache 5 menit per endpoint+key); bila jalur jaringan guest lambat/gangguan, app **fallback langsung ke penyedia** — jalur yang sama dengan validasi key. Chat selalu via guest dan OpenCode (butuh eksekusi tool). Custom mengirim endpoint lewat header `X-Sachet-Base-Url`; identitas percakapan dikirim lewat `sessionId` pada body chat.
 - Semua path tool dipenjara di *allowed roots* (`/root`, `/tmp`, `/sdcard`).
 - Keamanan unduhan env: sha256 rootfs & node **diverifikasi di CI** sebelum masuk APK; integritas berikutnya dijamin oleh tanda tangan APK itu sendiri.
 
@@ -90,10 +95,18 @@ Perilaku di pemilih model: saat daftar termuat dan hasil verifikasi sudah **basi
 
 ```bash
 # uji server agent (mock gateway untuk kedua penyedia, tanpa perlu Android)
-cd app/src/main/assets/server && node --test test/*.test.js
+(cd app/src/main/assets/server && node --test test/*.test.js)
 
-# build APK lokal (default arm64; environment assets dibangkitkan oleh CI, bukan ada di repo)
+# Siapkan kedua engine untuk ABI yang akan dibuild (Node.js + curl + tar).
+for version in 2.4.2 1.19.6; do
+  OC_VERSION="$version" SACHET_OC_SKIP_SMOKE=1 bash scripts/vendor-opencode.sh arm64-v8a
+done
+# Opsional: uji engine asli + provider mock lokal + eksekusi bash (tanpa key).
+SACHET_OC_BIN=/path/to/opencode node scripts/smoke-opencode.js
+# build APK lokal (default arm64; Ubuntu/Node/runtime-libs juga perlu disiapkan seperti di CI)
 ./gradlew assembleDebug
 ```
 
-CI (`.github/workflows/release.yml`): test server → per ABI { unduh + verifikasi sha256 + `xz -9e` env → `assembleRelease` (+ debug untuk arm64) } → verifikasi `apksigner` → Release tag **beta** + artifact. APK release ditandatangani **keystore stabil yang dikommit di repo privat ini** (`keystore/release.jks`, PKCS12, CN=Coding Sachet) — runner CI membangkitkan kunci debug acak per-run sehingga tanpa keystore stabil, update in-place Android akan selalu gagal.
+CI (`.github/workflows/release.yml`): test server → per ABI { siapkan Ubuntu/Node + kedua engine OpenCode dengan checksum yang dipatok → uji engine asli x64 dengan provider mock dan tool bash → build → verifikasi arsip, manifest, checksum dan arsitektur ELF dari APK final } → verifikasi `apksigner` → Release tag **beta** + artifact. Build APK ditolak bila aset engine belum disiapkan. Binary upstream tidak dimodifikasi. `/health` membedakan server hidup (`ok`) dan engine yang berhasil boot (`chatReady`); aplikasi hanya menampilkan runtime siap ketika keduanya terpenuhi. Data/cache engine dipisahkan per versi agar pergantian 2.4.2 ↔ 1.19.6 tidak mencampur database.
+
+APK release ditandatangani **keystore stabil yang dikommit di repo privat ini** (`keystore/release.jks`, PKCS12, CN=Coding Sachet) — runner CI membangkitkan kunci debug acak per-run sehingga tanpa keystore stabil, update in-place Android akan selalu gagal.

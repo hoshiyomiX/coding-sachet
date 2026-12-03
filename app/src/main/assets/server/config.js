@@ -149,6 +149,18 @@ const providers = {
     catalogueSweep: true,
     freeByProbe: false,
   },
+  xingchi: {
+    label: 'XingChi',
+    baseUrl: process.env.SACHET_XINGCHI_BASE_URL || 'https://api.xingchiapi.com/v1',
+    rpmLimit: 15,
+    rateLimitHint: 'Batas laju XingChi tercapai. Tunggu sebentar lalu coba lagi.',
+    maxTokens: null,
+  },
+  custom: {
+    label: 'Custom', baseUrl: '', rpmLimit: 15,
+    rateLimitHint: 'Batas laju provider tercapai. Tunggu sebentar lalu coba lagi.',
+    maxTokens: null,
+  },
 };
 
 const config = {
@@ -303,8 +315,21 @@ const config = {
 };
 
 /** Resolve a provider id ("apinex" | "nvidia" | "seek" | "ngodeai") to its spec, or null. */
-function providerById(id) {
+function normalizeBaseUrl(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  try {
+    const u = new URL(raw.trim());
+    if (!['http:', 'https:'].includes(u.protocol) || u.username || u.password || u.search || u.hash) return null;
+    return u.href.replace(/\/+$/, '');
+  } catch { return null; }
+}
+
+function providerById(id, baseUrl) {
+  if (id === 'custom') {
+    const normalized = normalizeBaseUrl(baseUrl);
+    return normalized ? { ...providers.custom, baseUrl: normalized } : null;
+  }
   return (id && Object.prototype.hasOwnProperty.call(providers, id)) ? providers[id] : null;
 }
 
-module.exports = { config, providers, providerById, HOME };
+module.exports = { config, providers, providerById, normalizeBaseUrl, HOME };

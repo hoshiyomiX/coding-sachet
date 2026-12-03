@@ -39,6 +39,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import id.codingsachet.mobile.Graph
 import id.codingsachet.mobile.api.Provider
+import androidx.compose.foundation.horizontalScroll
 import id.codingsachet.mobile.api.Providers
 import id.codingsachet.mobile.runtime.RuntimeState
 import id.codingsachet.mobile.ui.LocalStrings
@@ -54,6 +55,8 @@ fun OnboardingScreen(onDone: () -> Unit, onLangChange: (String) -> Unit) {
     val runtimeState by Graph.runtime.state.collectAsState()
 
     var provider by remember { mutableStateOf(Graph.prefs.active) }
+    var baseUrl by remember { mutableStateOf(Graph.prefs.customBaseUrl) }
+    val normalizedUrl = Providers.normalizeBaseUrl(baseUrl)
     var key by remember { mutableStateOf(Graph.prefs.keyFor(provider.id)) }
     var checking by remember { mutableStateOf(false) }
     var keyError by remember { mutableStateOf<String?>(null) }
@@ -74,11 +77,11 @@ fun OnboardingScreen(onDone: () -> Unit, onLangChange: (String) -> Unit) {
     }
 
     fun switchProvider(p: Provider) {
-        provider = p
+        provider = Graph.prefs.resolveProvider(p.id)
         Graph.prefs.provider = p.id
         key = Graph.prefs.keyFor(p.id)
         keyError = null
-        keyOk = key.isNotBlank()
+        keyOk = key.isNotBlank() && (p.id != "custom" || normalizedUrl != null)
     }
 
     Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
@@ -100,9 +103,10 @@ fun OnboardingScreen(onDone: () -> Unit, onLangChange: (String) -> Unit) {
 
             // provider chips + free-tier note
             Text(s.providerSection, style = MaterialTheme.typography.titleSmall)
-            androidx.compose.foundation.layout.Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            androidx.compose.foundation.layout.Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Providers.ALL.forEach { p ->
                     FilterChip(
+                        enabled = !checking,
                         selected = provider.id == p.id,
                         onClick = { switchProvider(p) },
                         label = { Text(p.label) },
@@ -115,9 +119,23 @@ fun OnboardingScreen(onDone: () -> Unit, onLangChange: (String) -> Unit) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
 
+            if (provider.id == "custom") {
+                OutlinedTextField(
+                    value = baseUrl,
+                    onValueChange = { baseUrl = it; keyOk = false; keyError = null },
+                    label = { Text(s.baseUrlLabel) },
+                    placeholder = { Text("https://example.com/v1") },
+                    enabled = !checking,
+                    singleLine = true,
+                    isError = baseUrl.isNotBlank() && normalizedUrl == null,
+                    supportingText = { if (normalizedUrl == null) Text(s.baseUrlInvalid) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
             OutlinedTextField(
                 value = key,
-                onValueChange = { key = it.trim(); keyError = null },
+                enabled = !checking,
+                onValueChange = { key = it.trim(); keyError = null; keyOk = false },
                 label = { Text("${s.apiKeyLabel} ${provider.label}") },
                 placeholder = { Text(provider.keyPrefix + "…") },
                 visualTransformation = PasswordVisualTransformation(),
@@ -132,10 +150,16 @@ fun OnboardingScreen(onDone: () -> Unit, onLangChange: (String) -> Unit) {
             Button(
                 onClick = {
                     checking = true; keyError = null
+                    val target = if (provider.id == "custom") provider.copy(baseUrl = normalizedUrl!!) else provider
                     scope.launch {
-                        val r = Graph.api.validateKey(key, provider)
+                        val r = Graph.api.validateKey(key, target)
                         checking = false
                         r.onSuccess {
+                            if (target.id == "custom") {
+                                Graph.verify.cancel("custom")
+                                Graph.prefs.customBaseUrl = target.baseUrl
+                                provider = Graph.prefs.active
+                            }
                             Graph.prefs.setKeyFor(provider.id, key)
                             keyOk = true
                         }.onFailure {
@@ -144,7 +168,7 @@ fun OnboardingScreen(onDone: () -> Unit, onLangChange: (String) -> Unit) {
                         }
                     }
                 },
-                enabled = key.isNotBlank() && !checking,
+                enabled = key.isNotBlank() && !checking && (provider.id != "custom" || normalizedUrl != null),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 if (checking) {
