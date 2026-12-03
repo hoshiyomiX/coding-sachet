@@ -1,0 +1,40 @@
+name: Native delegation experiment
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: ['2.4.2', '1.19.6']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Validate synthetic probe locally
+        run: node --test scripts/test-native-delegation.js
+      - name: Fetch pinned engine and probe native delegation
+        env:
+          OC_VERSION: ${{ matrix.engine }}
+          SACHET_OC_SKIP_SMOKE: '1'
+        run: |
+          set -euo pipefail
+          bash scripts/vendor-opencode.sh x86_64
+          PROBE_DIR="$RUNNER_TEMP/native-delegation/$OC_VERSION"
+          mkdir -p "$PROBE_DIR"
+          tar -xzf "app/build/generated/opencodeAssets/x86_64/opencode/opencode-linux-x64-$OC_VERSION.tgz" -C "$PROBE_DIR"
+          SACHET_OC_BIN="$PROBE_DIR/opencode" PROBE_REPORT="$GITHUB_WORKSPACE/native-delegation-report.json" node scripts/probe-native-delegation.js
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-delegation-${{ matrix.engine }}
+          path: native-delegation-report.json
+          if-no-files-found: warn
