@@ -77,9 +77,30 @@ const { config } = require('../app/src/main/assets/server/config');
         });
         assert.equal(responsesGateway.responsesAttempts, 2, 'Responses transport must make a tool round and a final round');
         assert.deepEqual(responsesGateway.responsePaths, ['/v1/responses', '/v1/responses']);
-        assert.ok(responsesGateway.requests[1].input.some((item) => item.type === 'function_call_output' &&
-          item.call_id === 'responses-smoke-tool' && String(item.output).includes('SACHET_RESPONSES_TOOL_OK')),
-        'tool output must be sent back through Responses API');
+        const followUpInput = responsesGateway.requests[1]?.input;
+        const functionOutputs = Array.isArray(followUpInput)
+          ? followUpInput.filter((item) => item?.type === 'function_call_output')
+          : [];
+        const hasExpectedToolOutput = functionOutputs.some((item) =>
+          item.call_id === 'responses-smoke-tool' && String(item.output).includes('SACHET_RESPONSES_TOOL_OK'));
+        // Keep diagnostics structural: a CI failure should tell us whether
+        // the provider omitted the output, changed the call id, or encoded
+        // output differently, without dumping prompt or provider payloads.
+        const safeFollowUp = {
+          inputTypes: Array.isArray(followUpInput)
+            ? followUpInput.map((item) => typeof item?.type === 'string' ? item.type : typeof item)
+            : typeof followUpInput,
+          functionOutputs: functionOutputs.map((item) => ({
+            callId: typeof item.call_id === 'string' ? item.call_id.slice(0, 100) : null,
+            outputType: Array.isArray(item.output) ? 'array' : typeof item.output,
+            outputHasToolMarker: String(item.output ?? '').includes('SACHET_RESPONSES_TOOL_OK'),
+            outputKeys: item.output && typeof item.output === 'object' && !Array.isArray(item.output)
+              ? Object.keys(item.output).slice(0, 20) : [],
+          })),
+          hasPreviousResponseId: typeof responsesGateway.requests[1]?.previous_response_id === 'string',
+        };
+        assert.ok(hasExpectedToolOutput,
+          `tool output must be sent back through Responses API; safe payload shape: ${JSON.stringify(safeFollowUp)}`);
         assert.ok(responseAdded.some((m) => m.role === 'assistant' && m.content.includes('SACHET_RESPONSES_REPLY_OK')),
           'Responses API final answer must reach app messages');
       } finally { await responsesGateway.close(); }
