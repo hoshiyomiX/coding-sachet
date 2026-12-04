@@ -25,9 +25,11 @@ antrean, isolasi percakapan, pemulihan konteks dan perubahan opsi.
 
 Runtime mengekstrak binary ke staging, memvalidasi sebelum publikasi atomik,
 dan menguji versi di guest. Aset terkompresi dibaca dengan `AssetManager.open()`.
-`/health` membedakan server hidup dengan `chatReady`; kesiapan engine
-mensyaratkan executable, versi dan boot API yang mengembalikan JSON.
-HTML fallback halaman web tidak dianggap bukti API sehat.
+`/health` membedakan server hidup dengan `chatReady` (executable dan versi
+tervalidasi), serta `engineLive` (proses konfigurasi aktif siap). Health tidak
+menyalakan serve sementara. Prewarm/chat menguji boot API yang mengembalikan
+JSON; HTML fallback halaman web tidak dianggap bukti API sehat. Lihat
+[pengukuran latensi](chat-latency.md) untuk trace, cache dan siklus prewarm.
 Bridge menolak versi selain 2.4.2/1.19.6 dan versi yang berbeda dari pilihan
 runtime. Jalur marker instalasi yang sudah cocok tetap memeriksa versi binary.
 

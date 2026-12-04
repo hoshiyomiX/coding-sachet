@@ -268,6 +268,17 @@ fun ChatScreen(
     // and must render "terputus…" instead of spinning
     // "berjalan…" forever — including after an app restart.
     val busyNow = live?.busy == true
+    // Re-run only for configuration/runtime changes, not streaming deltas.
+    // The server serializes this with chat startup; no prompt/session is made.
+    LaunchedEffect(engine, runtimeState, Graph.prefs.provider, Graph.prefs.apiKey,
+        Graph.prefs.active.baseUrl, Graph.prefs.orchestratorEffective, Graph.prefs.executorEffective,
+        Graph.prefs.requestOptions, runCatching { Graph.prefs.reasoningOptions(Graph.prefs.orchestratorEffective,
+            Graph.prefs.executorEffective.ifBlank { Graph.prefs.orchestratorEffective }) }.getOrNull()) {
+        if (runtimeState is RuntimeState.Running && !busyNow) {
+            val warming = engine?.prewarm(Graph.prefs.orchestratorEffective)
+            try { kotlinx.coroutines.awaitCancellation() } finally { warming?.cancel() }
+        }
+    }
     val activeCallIds = if (busyNow) {
         msgs.lastOrNull { it.role == "assistant" }?.toolCalls?.map {
             id.codingsachet.mobile.ui.toolIdentity(it.id, it.engineMessageId)
@@ -1154,6 +1165,12 @@ private fun LiveBubble(l: LiveTurn, onResume: () -> Unit = {}) {
         if (l.queued) {
             Text(s.chatQueued, style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        if (l.busy && !l.queued && !l.restarting && l.waiting == null && l.reconnect == null) {
+            id.codingsachet.mobile.ui.chatProgressLabel(l.stage)?.let { label ->
+                Text(label, style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
         // Rate-limit wait hint (client-side 15 RPM cap / 429 backoff).
         l.waiting?.let {

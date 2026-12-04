@@ -3,6 +3,7 @@ package id.codingsachet.mobile.ui
 import id.codingsachet.mobile.Graph
 import id.codingsachet.mobile.Logx
 import id.codingsachet.mobile.api.AgentApi
+import id.codingsachet.mobile.api.ChatTrace
 import id.codingsachet.mobile.api.GatewayStatus
 import id.codingsachet.mobile.data.Msg
 import id.codingsachet.mobile.data.Session
@@ -52,6 +53,7 @@ data class ToolCardUi(
 
 /** What is being streamed right now, below the persisted history. */
 data class LiveTurn(
+    val stage: String? = null,
     val historyRevision: Long = 0,
     val queued: Boolean = false,
     val thinking: String = "",
@@ -109,6 +111,7 @@ class ChatEngine(val session: Session) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var call: Call? = null
+    private var trace: ChatTrace? = null
 
     /** Notified after a turn finishes (success or error) — the screen uses
      *  it to refresh the remaining-token chip. */
@@ -159,9 +162,9 @@ class ChatEngine(val session: Session) {
 
     private fun armWatchdog() {
         watchdog?.cancel()
-        lastEventAt = System.currentTimeMillis()
+        lastEventAt = System.nanoTime() / 1_000_000
         watchdog = scope.launch {
-            while (isActive && System.currentTimeMillis() - lastEventAt < EVENT_SILENCE_MS) {
+            while (isActive && System.nanoTime() / 1_000_000 - lastEventAt < EVENT_SILENCE_MS) {
                 delay(10_000)
             }
             if (!isActive || turnCancelled || retryPending) return@launch
@@ -176,7 +179,7 @@ class ChatEngine(val session: Session) {
     }
 
     private fun bump() {
-        lastEventAt = System.currentTimeMillis()
+        lastEventAt = System.nanoTime() / 1_000_000
     }
 
     /** Returns false (caller keeps the input) when a turn cannot start.
@@ -185,6 +188,7 @@ class ChatEngine(val session: Session) {
      *  double-tap to start two streams. */
     fun send(text: String, model: String, agent: String = "build"): Boolean {
         if (busy || text.isBlank() || model.isBlank()) return false
+        trace = ChatTrace().also { it.mark("tap") }
         if (!captureTurn(model, agent)) return false
         session.agent = agent
         completedToolStatus.clear()
@@ -295,6 +299,7 @@ class ChatEngine(val session: Session) {
     private fun startStream(model: String) {
         val attempt = ++streamAttempt
         val cfg = turnConfig ?: return
+        trace = trace?.attempt()
         // Fresh stream attempt (initial or auto-retry): the done marker
         // belongs to THIS attempt, not the one that just died.
         receivedDone = false
@@ -318,6 +323,7 @@ class ChatEngine(val session: Session) {
             workdir = cfg.workdir,
             sessionId = session.id,
             agent = cfg.agent,
+            trace = trace,
             onEvent = { ev -> scope.launch { if (attempt == streamAttempt && !turnCancelled) handle(ev) } },
             onError = { msg, kind -> scope.launch { if (attempt == streamAttempt && !turnCancelled) onStreamError(msg, kind) } },
             onClosed = { scope.launch { if (attempt == streamAttempt && !turnCancelled) finish() } },
@@ -335,6 +341,16 @@ class ChatEngine(val session: Session) {
         val project = session.project ?: return null
         val base = Graph.prefs.workdirHint.ifBlank { "/sdcard/coding-sachet" }
         return id.codingsachet.mobile.ui.projectDir(base, project)
+    }
+
+    fun prewarm(model: String): Call? {
+        if (busy || model.isBlank() || Graph.prefs.apiKey.isBlank()) return null
+        return try {
+            Graph.api.prewarm(Graph.prefs.apiKey, Graph.prefs.active, model, requestOptions(model), sessionWorkdir())
+        } catch (e: Exception) {
+            Logx.d("chat", "prewarm dilewati: ${e.javaClass.simpleName}")
+            null
+        }
     }
 
     /** Only an explicitly selected scheme supplies app instructions.
@@ -363,10 +379,18 @@ class ChatEngine(val session: Session) {
     }
 
     private suspend fun handle(ev: JsonObject) {
-        bump() // event data apa pun = turn hidup (watchdog diam di-reset)
         // T-ML73: data mengalir dari gateway → koneksi LIVE (dot hijau
         // real-time, tanpa menunggu probe periodik berikutnya).
         val type = ev["type"]?.jsonPrimitive?.content
+        if (countsAsChatActivity(type)) bump()
+        if (type == "status") {
+            live.value = live.value?.copy(stage = ev.str("stage"), queued = false)
+            return
+        }
+        if (type in listOf("think", "text", "tool", "message", "toolresult")) {
+            trace?.first("state_applied")
+            live.value = live.value?.copy(stage = null)
+        }
         live.value = live.value?.copy(queued = type == "queued")
         if (type in listOf("think", "text", "tool", "toolend", "message", "toolresult", "usage")) {
             turnConfig?.let {
@@ -642,6 +666,7 @@ class ChatEngine(val session: Session) {
             live.value = null
         }
         preservePartial()
+        trace?.mark("finish", "done=$receivedDone error=${live.value?.error != null}")
         onTurnFinished?.invoke()
     }
 
@@ -656,6 +681,7 @@ class ChatEngine(val session: Session) {
         // bisa dilanjutkan: server melanjutkan sesinya dengan instruksi
         // "[lanjutan]".
         if (!canContinueFromHistory(session.messages, allowText = true)) return false
+        trace = ChatTrace().also { it.mark("continue") }
         if (!captureTurn(session.model, session.agent)) return false
         completedToolStatus.clear()
         receivedAnything = false
@@ -671,6 +697,7 @@ class ChatEngine(val session: Session) {
     }
 
     fun stop() {
+        trace?.mark("cancelled")
         Logx.i("chat", "stop ditekan — batalkan stream session=${session.id}")
         watchdog?.cancel()
         turnCancelled = true

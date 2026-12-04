@@ -206,7 +206,7 @@ describe('T-ML71 fase macet tanpa terminal', () => {
 
   test('T-ML79: event run-aktivitas sesi milik run menyetel activityAt (watchdog hidup)', () => {
     const st = { msgs: new Map(), added: [], emit: () => {}, sid: 'ses_x', activityAt: 0 };
-    const t0 = Date.now();
+    const t0 = performance.now();
     translate({ type: 'session.inbox.enqueued', data: { sessionID: 'ses_x' } }, st);
     translate({ type: 'session.form.created', data: { sessionID: 'ses_x' } }, st);
     translate({ type: 'session.usage.updated', data: { sessionID: 'ses_x', tokens: { input: 1 } } }, st);

@@ -21,7 +21,8 @@ const fs = require('fs');
 const path = require('path');
 const { config, providerById, HOME } = require('./config');
 const { verifyModels } = require('./verify');
-const { runOcChat, ocBundleAvailable, engineHealth, parseDualConfig: parseOcDualConfig, _internals: { sanitizeModelSettings } } = require('./oc-bridge');
+const { runOcChat, prewarmEngine, ocBundleAvailable, engineHealth, parseDualConfig: parseOcDualConfig, _internals: { sanitizeModelSettings } } = require('./oc-bridge');
+const { createTrace } = require('./latency');
 const { safePath, listDir, readFile, writeFile } = require('./tools');
 const { fetchWithRetry, fetchRetryTimeout, netErrorDetail } = require('./net');
 const log = require('./log');
@@ -364,6 +365,8 @@ async function route(req, res) {
       chatReady: engine.ready,
       engineVersion: engine.version || null,
       engineError: engine.error || null,
+      engineReadiness: engine.readiness || null,
+      engineLive: engine.live || false,
       providers: Object.fromEntries(
         Object.entries(config.providers).map(([id, p]) => [id, p.baseUrl])
       ),
@@ -398,7 +401,16 @@ async function route(req, res) {
     }
   }
 
-  if (req.method === 'POST' && url.pathname === '/api/chat') {
+  if (req.method === 'POST' && ['/api/chat', '/api/engine/prewarm'].includes(url.pathname)) {
+    const warming = url.pathname === '/api/engine/prewarm';
+    const trace = createTrace(req.headers['x-sachet-request-id'], req.headers['x-sachet-attempt-id']);
+    let outcome = 'disconnected';
+    let summarized = false;
+    const summarize = () => { if (!summarized) { summarized = true; trace.summary(res.statusCode >= 400 ? 'rejected' : outcome); } };
+    res.once('finish', summarize);
+    res.once('close', summarize);
+    const abort = new AbortController();
+    res.on('close', () => abort.abort());
     const key = gatewayKey(req);
     if (!key) return sendJson(res, 401, { error: 'X-Sachet-Key hilang' });
     const providerId = gatewayProviderId(req);
@@ -410,7 +422,7 @@ async function route(req, res) {
     try { body = await readJson(req, config.jsonBodyLimit); } catch (e) {
       return sendJson(res, 400, { error: `body: ${e.message}` });
     }
-    if (!body.model || !Array.isArray(body.messages)) {
+    if (!body.model || (!warming && !Array.isArray(body.messages))) {
       log.wrn('srv', 'chat: body tanpa model/messages');
       return sendJson(res, 400, { error: 'model dan messages wajib' });
     }
@@ -432,7 +444,7 @@ async function route(req, res) {
         let catalog = modelsCache.get(cacheKey);
         if (!catalog || Date.now() - catalog.at >= MODELS_CACHE_TTL) {
           const metadata = Object.create(null);
-          const ids = await fetchModels(key, provider, undefined, metadata);
+          const ids = await fetchModels(key, provider, abort.signal, metadata);
           catalog = { at: Date.now(), ids, reasoning: metadata };
           modelsCache.set(cacheKey, catalog);
         }
@@ -441,6 +453,17 @@ async function route(req, res) {
       } catch (e) { return sendJson(res, 400, { error: e.message }); }
     }
     const ocReady = ocBundleAvailable();
+    trace.mark('validated', { prewarm: warming, historyCount: body.messages?.length ?? 0 });
+    if (warming) {
+      try {
+        const result = await prewarmEngine({ apiKey: key, providerId, providerBaseUrl: provider.baseUrl,
+          model: ocDual?.orchestrator || body.model, executor: ocDual?.executor || null,
+          options: structuredOptions, workdir: typeof body.workdir === 'string' ? body.workdir.slice(0, 512) : undefined,
+          signal: abort.signal, trace });
+        outcome = 'ready';
+        return sendJson(res, 200, result);
+      } catch (e) { outcome = abort.signal.aborted ? 'cancelled' : 'error'; return sendJson(res, 503, { error: e.message }); }
+    }
     if (ocDual && !ocReady) {
       log.wrn('srv', `kunci "oc" aktif tapi biner opencode tidak ditemukan — dual-model tidak berjalan, run model tunggal`);
     }
@@ -459,13 +482,15 @@ async function route(req, res) {
       Connection: 'keep-alive',
       'X-Accel-Buffering': 'no',
     });
+    res.flushHeaders();
+    let actualModel = null;
     const emit = (ev) => {
+      if (ev.type === 'model') actualModel = ev.model;
+      if (ev.type === 'error' && outcome !== 'cancelled') outcome = 'error';
+      if (ev.type === 'done' && outcome === 'disconnected') outcome = 'done';
       try { res.write(`data: ${JSON.stringify(ev)}\n\n`); } catch { /* client gone */ }
     };
     const keepAlive = setInterval(() => { try { res.write(': ping\n\n'); } catch { /* ignore */ } }, 15000);
-
-    const abort = new AbortController();
-    res.on('close', () => abort.abort());
 
     try {
       // Engine oc adalah SATU-SATUNYA jalur chat.
@@ -487,11 +512,14 @@ async function route(req, res) {
         options: structuredOptions,
         workdir: typeof body.workdir === 'string' ? body.workdir.slice(0, 512) : undefined,
         signal: abort.signal,
+        trace,
         emit,
       });
       chatTurns = added.filter((m) => m.role === 'assistant').length;
-      log.inf('srv', `chat selesai ${providerId} ${body.model} engine=oc turns=${chatTurns} msgs+${added.length} ${Date.now() - chatT0}ms`);
+      trace.mark('terminal', { selectedModel: actualModel, requestedModel: body.model, turns: chatTurns, added: added.length });
+      log.inf('srv', `chat selesai ${providerId} ${actualModel || '(belum dipilih)'} engine=oc turns=${chatTurns} msgs+${added.length} ${Date.now() - chatT0}ms`);
     } catch (e) {
+      outcome = abort.signal.aborted ? 'cancelled' : 'error';
       // A user stop (stop button / screen close) aborts the run — that is a
       // normal exit, not a failure; keep the error channel for real faults.
       if (e.message === 'dibatalkan') log.dbg('srv', `chat dibatalkan user ${providerId} ${body.model} ${Date.now() - chatT0}ms`);

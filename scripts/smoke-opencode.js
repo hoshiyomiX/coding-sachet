@@ -12,7 +12,8 @@ process.env.SACHET_OC_TRACE_TOOL_SHAPES = '1';
 process.env.SACHET_WORKDIR = path.join(dir, 'work');
 fs.mkdirSync(process.env.SACHET_WORKDIR);
 const { startMockGateway } = require('../app/src/main/assets/server/test/mock-gateway');
-const { runOcChat, killServe, engineHealth } = require('../app/src/main/assets/server/oc-bridge');
+const { runOcChat, prewarmEngine, killServe, engineHealth } = require('../app/src/main/assets/server/oc-bridge');
+const { createTrace } = require('../app/src/main/assets/server/latency');
 const { config } = require('../app/src/main/assets/server/config');
 
 function assertToolContract(messages, events, id, marker) {
@@ -66,14 +67,24 @@ function assertToolContract(messages, events, id, marker) {
       }), /XingChi memerlukan OpenCode 2\.4\.2.*1\.19\.6/);
       assert.equal(gateway.requests.length, 0, 'unsupported Responses transport must fail before provider execution');
     }
+    const options = health.version === '1.19.6' ? {} : {
+      ...sampling, modelReasoning: { 'test-mini': {
+        effort: 'high', thinking: true, thinkingLevel: 'deep', thinkingBudget: 2048,
+      } },
+    };
+    await prewarmEngine({
+      providerId: 'custom', providerBaseUrl: `http://127.0.0.1:${gateway.port}/v1`,
+      apiKey: 'sk-test-123', model: 'test-mini', options,
+      workdir: process.env.SACHET_WORKDIR, signal: controller.signal,
+      trace: createTrace('smoke-prewarm', 'initial'),
+    });
+    assert.equal(gateway.requests.length, 0, 'prewarm must not invoke provider generation');
+    assert.equal((await engineHealth()).live, true, 'configured process is ready after prewarm');
+    const trace = createTrace('smoke-chat', 'initial');
     const added = await runOcChat({
       providerId: 'custom', providerBaseUrl: `http://127.0.0.1:${gateway.port}/v1`,
       apiKey: 'sk-test-123', model: 'test-mini', conversationId: 'smoke',
-      options: health.version === '1.19.6' ? {} : {
-        ...sampling, modelReasoning: { 'test-mini': {
-          effort: 'high', thinking: true, thinkingLevel: 'deep', thinkingBudget: 2048,
-        } },
-      },
+      options, trace,
       messages: [{ role: 'user', content: 'Run printf SACHET_TOOL_OK with bash and report the result.' }],
       workdir: process.env.SACHET_WORKDIR, signal: controller.signal, emit: (e) => events.push(e),
     });
@@ -95,6 +106,9 @@ function assertToolContract(messages, events, id, marker) {
     assert.ok(added.some((m) => m.role === 'assistant' && m.content.includes('SACHET_REPLY_OK')), 'provider reply must reach app messages');
     assertToolContract(added, events, 'smoke-tool', 'SACHET_TOOL_OK');
     assert.equal(events.at(-1).type, 'done');
+    trace.summary('done');
+    assert.deepEqual(events.filter((event) => event.type === 'status').map((event) => event.stage),
+      ['engine', 'session', 'prompt_send', 'waiting']);
 
     if (health.version === '2.4.2') {
       const responsesGateway = await startMockGateway([

@@ -64,7 +64,7 @@ const OC_PROVIDER_ID = 'sachet';
 // Keduanya dipilih eksplisit (SACHET_OC_VERSION); tidak ada fallback. Fitur
 // yang beda antar engine (agent harness /api/session/:id/agent, `agent` di
 // config) TIDAK diasumsikan ada — bridge memprobe
-// /openapi.json + --version sekali per serve dan menurunkan `caps`
+// /openapi.json + --version per instalasi dan menurunkan `caps`
 // sessionAgent. Lihat detectCaps di ensureServe.
 const OC_KNOWN_VERSIONS = ['2.4.2', '1.19.6'];
 
@@ -115,12 +115,47 @@ function ocBundleAvailable() {
 }
 
 let healthProbe;
+let healthIdentity;
+let versionCache;
+const versionProbes = new Map();
+const capsCache = new Map();
+function installationIdentity() {
+  const s = fs.statSync(OC_BIN);
+  return JSON.stringify([fs.realpathSync(OC_BIN), s.ino, s.size, s.mtimeMs, s.ctimeMs, process.env.SACHET_OC_VERSION || '']);
+}
 async function engineHealth() {
   if (!ocBundleAvailable()) return { ready: false, error: `Binary OpenCode tidak tersedia atau tidak executable: ${OC_BIN}` };
-  if (!healthProbe) healthProbe = probeEngine().catch((e) => ({ ready: false, error: e.message }));
+  const identity = installationIdentity();
+  if (healthIdentity !== identity) { healthProbe = null; healthIdentity = identity; }
+  // Liveness must not boot a disposable engine. Configured startup is shared
+  // by prewarm and chat; report installation validation and live readiness apart.
+  if (!healthProbe) healthProbe = cachedVersion().then((version) => ({ ready: true, version }))
+    .catch((e) => ({ ready: false, error: e.message }));
   const result = await healthProbe;
   if (!result.ready) healthProbe = null;
-  return result;
+  return { ...result, readiness: 'installation', live: !!(active?.ready && active.identity === identity &&
+    active.proc.exitCode === null && active.proc.signalCode === null) };
+}
+
+async function cachedVersion(signal) {
+  const identity = installationIdentity();
+  if (versionCache?.identity === identity) return versionCache.version;
+  if (!versionProbes.has(identity)) {
+    const pending = probeVersion().then((version) => {
+      versionCache = { identity, version };
+      return version;
+    }).finally(() => versionProbes.delete(identity));
+    versionProbes.set(identity, pending);
+  }
+  const pending = versionProbes.get(identity);
+  if (!signal) return pending;
+  // A cancelled startup must not cancel a probe shared with /health.
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(new Error('dibatalkan'));
+    signal.addEventListener('abort', abort, { once: true });
+    if (signal.aborted) abort();
+    pending.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+  });
 }
 
 async function probeVersion(signal) {
@@ -168,34 +203,6 @@ async function engineResponds(port, password, signal) {
     } catch { /* SPA fallback HTML is not an API readiness response. */ }
   }
   return false;
-}
-
-async function probeEngine() {
-  const version = await probeVersion();
-  const port = await freePort();
-  const password = crypto.randomBytes(24).toString('hex');
-  const dir = path.join(STATE_DIR, 'startup-probe');
-  fs.mkdirSync(dir, { recursive: true });
-  let errTail = '';
-  const proc = spawn(OC_BIN, ['serve', '--hostname', '127.0.0.1', '--port', String(port)], {
-    cwd: config.workdir,
-    env: { ...process.env, ...engineStorageEnv(version), XDG_CONFIG_HOME: dir, OPENCODE_SERVER_PASSWORD: password,
-      OPENCODE_DISABLE_AUTOUPDATE: '1', OPENCODE_DISABLE_MODELS_FETCH: '1' },
-    stdio: ['ignore', 'ignore', 'pipe'],
-  });
-  proc.stderr.on('data', (chunk) => { errTail = (errTail + chunk).slice(-1000); });
-  let spawnError;
-  proc.on('error', (e) => { spawnError = e; });
-  try {
-    const deadline = Date.now() + 30000;
-    while (Date.now() < deadline && proc.exitCode === null && !spawnError) {
-      if (await engineResponds(port, password)) return { ready: true, version };
-      await new Promise((resolve) => setTimeout(resolve, 200));
-    }
-    throw new Error(`OpenCode serve gagal boot${spawnError ? `: ${spawnError.message}` : ''}${errTail ? `: ${errTail.trim().slice(-500)}` : ''}`);
-  } finally {
-    if (proc.exitCode === null) proc.kill('SIGKILL');
-  }
 }
 
 // ---------------------------------------------------------------- util
@@ -386,7 +393,7 @@ function ocRequest(port, password, method, urlPath, body, timeoutMs = 30000, sig
  *  versi lama. Solusi: fallback polling /api/event?direct bila SSE mati <
  *  45s tanpa event sama sekali… simpelnya: set socket keepAlive + deteksi
  *  putus-CEPAT lalu RECONNECT otomatis (bukan langsung gagal-kan run). */
-function openEventStream(port, password, filter) {
+function openEventStream(port, password, filter, observe) {
   const events = [];
   const waiters = [];
   let buf = '';
@@ -417,6 +424,7 @@ function openEventStream(port, password, filter) {
           if (!rec || typeof rec.type !== 'string') continue;
           rec.type = rec.type.replace(/^session\.next\./, 'session.');
           if (filter && !filter(rec)) continue;
+          observe?.(rec);
           events.push(rec);
           log.dbg('oc', `event ${rec.type} sid=${rec.data && rec.data.sessionID}`);
           for (const w of waiters.splice(0)) w();
@@ -452,17 +460,18 @@ function conversationDir(serveKey, conversationId) {
 
 /** Matikan serve lama dengan sopan. */
 async function killServe() {
+  clearTimeout(idleTimer);
   const a = active;
   active = null;
   if (!a) return;
   const alive = () => a.proc.exitCode === null && a.proc.signalCode === null;
   if (alive()) a.proc.kill('SIGTERM');
-  const t0 = Date.now();
-  while (alive() && Date.now() - t0 < 3000) {
+  const t0 = performance.now();
+  while (alive() && performance.now() - t0 < 3000) {
     await new Promise((r) => setTimeout(r, 100));
   }
   if (alive()) a.proc.kill('SIGKILL');
-  log.dbg('oc', `serve ${a.keyhash} dihentikan (${Date.now() - t0}ms)`);
+  log.dbg('oc', `serve ${a.keyhash} dihentikan (${Math.round(performance.now() - t0)}ms)`);
 }
 
 /** Resolve local OpenAPI schema references and allOf without following cycles. */
@@ -483,8 +492,9 @@ function resolveSchema(schema, spec, seen = new Set()) {
   return resolved;
 }
 
-/** Deteksi kemampuan engine sekali per serve; agent selection requires POST. */
-async function detectCaps(port, password, version, signal) {
+/** Cache successful capabilities by installation; agent selection requires POST. */
+async function detectCaps(port, password, version, signal, identity) {
+  if (identity && capsCache.has(identity)) return { ...capsCache.get(identity) };
   const legacy = /^1\.19\./.test(version || '');
   const caps = { sessionAgent: false, promptEnvelope: legacy };
   let spec;
@@ -504,17 +514,32 @@ async function detectCaps(port, password, version, signal) {
   caps.promptResume = resolveSchema(properties.resume, spec).type === 'boolean';
   caps.waitPath = Object.keys(paths).find((p) => /^\/api\/(?:experimental\/)?session\/\{[^}]+\}\/wait$/.test(p)) || null;
   caps.activePath = paths['/api/session/active'] ? '/api/session/active' : null;
+  if (identity && Object.keys(paths).length) {
+    capsCache.clear(); // only the current installation; never cache conservative failures
+    capsCache.set(identity, { ...caps });
+  }
   return caps;
 }
 
 /** Pastikan serve untuk kunci ini hidup & sehat. Melempar bila biner hilang. */
-async function ensureServe({ apiKey, providerId, providerBaseUrl, model, executor, workdir, options, signal, portRetry = 0 }) {
+async function ensureServe(args) {
+  clearTimeout(idleTimer);
+  try { return await startServe(args); }
+  catch (e) { await killServe(); throw e; }
+}
+async function startServe({ apiKey, providerId, providerBaseUrl, model, executor, workdir, options, signal, trace, portRetry = 0 }) {
   if (signal && signal.aborted) throw new Error('dibatalkan');
   const key = sessionKey(providerId, model, executor, workdir, sha(apiKey).slice(0, 12), providerBaseUrl);
   const keyhash = sha(key).slice(0, 16);
   const dir = path.join(STATE_DIR, keyhash);
   const settingsKey = JSON.stringify(sanitizeModelSettings(options));
-  if (active && active.key === key && active.settingsKey === settingsKey && active.proc.exitCode === null && active.proc.signalCode === null) return active;
+  const identity = ocBundleAvailable() ? installationIdentity() : '';
+  if (active && active.ready && active.identity === identity && active.key === key && active.settingsKey === settingsKey && active.proc.exitCode === null && active.proc.signalCode === null) {
+    trace?.mark('engine_reuse', { reused: true });
+    return active;
+  }
+  trace?.mark('engine_reuse', { reused: false, reason: !active ? 'cold' : active.identity !== identity ? 'installation_changed' :
+    active.key !== key ? 'configuration_changed' : active.settingsKey !== settingsKey ? 'settings_changed' : 'process_unavailable' });
 
   if (!ocBundleAvailable()) {
     throw new Error(`biner opencode tidak ditemukan di ${OC_BIN} (aset APK gagal diekstrak?)`);
@@ -524,11 +549,14 @@ async function ensureServe({ apiKey, providerId, providerBaseUrl, model, executo
 
   await killServe();
 
-  const version = await probeVersion(signal);
+  trace?.mark('version_start');
+  const version = await cachedVersion(signal);
+  trace?.mark('version_ready', { version });
   validateProviderEngine(provider, version);
   validateEngineModelSettings(version, options);
   const legacy = /^1\.19\./.test(version);
   writeOpencodeConfig(dir, { provider, model, apiKey, executor, options });
+  trace?.mark('config_ready');
   const port = await freePort();
   const password = crypto.randomBytes(24).toString('base64url');
   const args = [
@@ -548,6 +576,7 @@ async function ensureServe({ apiKey, providerId, providerBaseUrl, model, executo
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
+  trace?.mark('spawn');
   let errTail = '';
   proc.stderr.setEncoding('utf8');
   proc.stderr.on('data', (d) => { errTail = (errTail + d).slice(-4000); });
@@ -557,12 +586,12 @@ async function ensureServe({ apiKey, providerId, providerBaseUrl, model, executo
   });
   let spawnError;
   proc.on('error', (e) => { spawnError = e; });
-  const entry = { key, keyhash, settingsKey, dir, proc, port, password, errTail: () => errTail, caps: null, version };
+  const entry = { key, keyhash, settingsKey, identity, ready: false, dir, proc, port, password, errTail: () => errTail, caps: null, version };
   active = entry;
 
   // Health: GET /api/config → 200 (Basic). Maks ~30s (cold start Bun).
-  const deadline = Date.now() + 30000;
-  while (Date.now() < deadline) {
+  const deadline = performance.now() + 30000;
+  while (performance.now() < deadline) {
     if (signal && signal.aborted) throw new Error('dibatalkan');
     if (spawnError) { await killServe(); throw new Error(`OpenCode gagal dimulai: ${spawnError.message}`); }
     if (proc.exitCode !== null) {
@@ -574,15 +603,18 @@ async function ensureServe({ apiKey, providerId, providerBaseUrl, model, executo
       if (/EADDRINUSE/.test(detail) && portRetry < 3) {
         log.wrn('oc', `port ${port} keburu dipakai proses lain — pilih port baru (${portRetry + 1}/3)`);
         await waitAbortable(100, signal);
-        return ensureServe({ apiKey, providerId, providerBaseUrl, model, executor, workdir, options, signal, portRetry: portRetry + 1 });
+        return startServe({ apiKey, providerId, providerBaseUrl, model, executor, workdir, options, signal, trace, portRetry: portRetry + 1 });
       }
       throw new Error(detail);
     }
     if (await engineResponds(port, password, signal)) {
+      trace?.mark('health_ready');
       // Probe kemampuan sekali; gagal/tidak meyakinkan → default konservatif.
       const dflt = { sessionAgent: false, promptEnvelope: legacy };
-      entry.caps = await detectCaps(port, password, entry.version, signal).catch(() => dflt);
+      entry.caps = await detectCaps(port, password, entry.version, signal, identity).catch(() => dflt);
       if (signal && signal.aborted) throw new Error('dibatalkan');
+      entry.ready = true;
+      trace?.mark('capabilities_ready');
       log.dbg('oc', `serve ${keyhash} siap (versi ${entry.version || '?'}, caps=${JSON.stringify(entry.caps)})`);
       return entry;
     }
@@ -703,7 +735,7 @@ function translate(rec, st) {
   // mengubah akumulator pesan) sehingga `lastEventTime` tidak ikut maju;
   // run bisa salah dinyatakan macet padahal server jalan. Setel
   // `st.activityAt` di sini untuk SEMUA event sesi milik run ini.
-  if (st && d.sessionID === st.sid) st.activityAt = Date.now();
+  if (st && d.sessionID === st.sid) st.activityAt = performance.now();
   // Akumulator pesan aktif — dipakai pompa fase utk mengenali "tool masih
   // berjalan" (diam panjang saat eksekusi tool adalah normal, bukan macet).
   const accOf = (msgId) => {
@@ -941,38 +973,78 @@ function promptFor(messages, seen, fresh, systemPrompt = '') {
 // cannot kill the engine or mutate a session while another run uses it.
 let runQueue = Promise.resolve();
 let pendingRuns = 0;
+let idleTimer;
+const IDLE_MS = envInt('SACHET_OC_IDLE_MS', 120000);
+function armIdleRelease() {
+  clearTimeout(idleTimer);
+  if (!active || pendingRuns || !IDLE_MS) return;
+  idleTimer = setTimeout(() => { if (!pendingRuns) killServe().catch(() => {}); }, IDLE_MS);
+  idleTimer.unref();
+}
+function exclusive(task, signal) {
+  pendingRuns++;
+  clearTimeout(idleTimer);
+  const job = runQueue.then(async () => {
+    if (signal?.aborted) throw new Error('dibatalkan');
+    return task();
+  }).finally(() => { pendingRuns--; armIdleRelease(); });
+  runQueue = job.catch(() => {});
+  // Cancellation of a queued caller is immediate; its slot stays ordered and
+  // becomes a no-op when reached. Never release another task into a live run.
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(new Error('dibatalkan'));
+    signal?.addEventListener('abort', abort, { once: true });
+    if (signal?.aborted) abort();
+    job.then(resolve, reject).finally(() => signal?.removeEventListener('abort', abort));
+  });
+}
+async function prewarmEngine(args) {
+  args.trace?.mark('queue');
+  return exclusive(async () => {
+    args.trace?.mark('dequeued');
+    args.trace?.mark('engine');
+    const entry = await ensureServe({ ...args, workdir: resolveWorkdir(args.workdir) });
+    args.trace?.mark('engine_ready');
+    return { ready: true, version: entry.version };
+  }, args.signal);
+}
 async function runOcChat(args) {
-  const queued = pendingRuns++ > 0;
-  const previous = runQueue;
-  let release;
-  runQueue = new Promise((resolve) => { release = resolve; });
-  const heartbeat = setInterval(() => args.emit({ type: 'queued' }), 15000);
+  const queued = pendingRuns > 0;
+  args.trace?.mark('queue');
+  const heartbeat = queued ? setInterval(() => args.emit({ type: 'queued' }), 15000) : null;
   try {
     if (queued) args.emit({ type: 'queued' });
-    await previous;
-    clearInterval(heartbeat);
-    if (args.signal && args.signal.aborted) throw new Error('dibatalkan');
-    if (queued) args.emit({ type: 'started' });
-    return await runOcChatExclusive(args);
-  } finally { clearInterval(heartbeat); pendingRuns--; release(); }
+    return await exclusive(async () => {
+      clearInterval(heartbeat);
+      args.trace?.mark('dequeued');
+      if (queued) args.emit({ type: 'started' });
+      return runOcChatExclusive(args);
+    }, args.signal);
+  } finally { clearInterval(heartbeat); }
 }
 
-async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, conversationId, systemPrompt, model, executor, agent = 'build', messages, options, signal, emit, workdir }) {
+async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, conversationId, systemPrompt, model, executor, agent = 'build', messages, options, signal, emit, workdir, trace }) {
   if (!Array.isArray(messages)) throw new Error('messages wajib array');
   if (!['plan', 'build'].includes(agent)) throw new Error('agent harus plan atau build');
   const send = emit;
   let outputStarted = false;
   emit = (ev) => {
+    if (ev.type === 'think' && ev.delta) trace?.first('first_reasoning');
+    if (ev.type === 'text' && ev.delta) trace?.first('first_text');
+    if (['think', 'text'].includes(ev.type) && ev.delta) trace?.first('first_output');
     if (['think', 'text', 'tool', 'message', 'toolresult'].includes(ev.type)) outputStarted = true;
     send(ev);
   };
+  const stage = (name, fields) => { trace?.mark(name, fields); emit({ type: 'status', stage: name }); };
   const wd = resolveWorkdir(workdir);
 
   const probeKey = sessionKey(providerId, model, executor, wd, sha(apiKey).slice(0, 12), providerBaseUrl);
   const probeDir = conversationDir(probeKey, conversationId);
   let st = readState(probeDir);
+  let sessionReason = st.sid ? 'matching_history' : 'no_session';
   if (st.seen > 0 && (messages.length < st.seen || hashPrefix(messages, st.seen) !== st.prefix)) {
     st = { sid: '', seen: 0, prefix: '', gen: (st.gen || 0) + 1 };
+    sessionReason = 'history_changed';
     writeState(probeDir, st);
     log.wrn('oc', `history app menyimpang dari sesi OpenCode — sesi baru gen=${st.gen} (konteks lama dibuang)`);
   }
@@ -980,10 +1052,14 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
   const added = [];
 
   const runAttempt = async (attempt) => {
+    trace?.mark('engine_attempt', { engineAttempt: attempt });
+    stage('engine');
     let usedStream = null; // SSE aktif — finally menutup yang TERAKHIR, bukan yang sudah diganti reconnect
-    const entry = await ensureServe({ apiKey, providerId, providerBaseUrl, model, executor, workdir: wd, options, signal });
+    const entry = await ensureServe({ apiKey, providerId, providerBaseUrl, model, executor, workdir: wd, options, signal, trace });
+    trace?.mark('engine_ready');
     if (signal && signal.aborted) throw new Error('dibatalkan');
     if (st.engineVersion !== entry.version || st.workflow !== STOCK_WORKFLOW) {
+      sessionReason = 'engine_or_workflow_changed';
       st = { sid: '', seen: 0, prefix: '', gen: (st.gen || 0) + 1, engineVersion: entry.version, workflow: STOCK_WORKFLOW };
       writeState(probeDir, st);
     }
@@ -994,6 +1070,7 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
     if (!useHarness && (agent === 'plan' || dualExecutor))
       throw new Error(`OpenCode ${entry.version}: pemilihan agent Plan/Build tidak didukung; gunakan Build dengan satu model`);
     const selectedModel = agent === 'build' && dualExecutor ? dualExecutor : model;
+    stage('session', { requestedModel: model, selectedModel, agent, reused: !!st.sid, reason: sessionReason });
 
     // Reuse the engine transcript across explicit Plan/Build turns.
     let sid = st.sid;
@@ -1031,15 +1108,23 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
       throw e;
     }
     if (signal && signal.aborted) throw new Error('dibatalkan');
-    if (dualExecutor || agent === 'plan')
-      emit({ type: 'model', model: selectedModel, role: agent === 'plan' ? 'orchestrator' : 'executor', agent });
+    trace?.mark('selection_ready', { selectedModel, agent });
+    emit({ type: 'model', model: selectedModel, role: agent === 'plan' ? 'orchestrator' : 'executor', agent });
 
     // Preserve user input and explicitly supplied instructions only.
     const prompt = promptFor(messages, reused ? st.seen : 0, !reused, systemPrompt);
+    trace?.mark('prompt_ready', { historyCount: messages.length, seen: st.seen, promptCharacters: prompt.length });
     log.inf('oc', `prompt ${prompt.length}ch (history ${messages.length} msg, seen ${st.seen}${attempt > 1 ? `, percobaan ${attempt}` : ''})`);
     // Buka SSE SEBELUM prompt agar tidak ada event awal yang terlewat.
     // `let` + filter disimpan: pump reconnect SSE putus-awal (bukti v2.4.2).
-    let stream = openEventStream(port, password, (rec) => (rec.data && rec.data.sessionID ? rec.data.sessionID === sid : true));
+    const observe = (rec) => {
+      if (!isRunActivity(rec)) return;
+      trace?.first('first_session_event', { eventType: rec.type });
+      if (rec.type === 'session.reasoning.delta' && rec.data?.delta) trace?.first('first_reasoning');
+      if (rec.type === 'session.text.delta' && rec.data?.delta) trace?.first('first_text');
+      if (['session.reasoning.delta', 'session.text.delta'].includes(rec.type) && rec.data?.delta) trace?.first('first_output');
+    };
+    let stream = openEventStream(port, password, (rec) => (rec.data && rec.data.sessionID ? rec.data.sessionID === sid : true), observe);
     usedStream = stream;
     const streamFilter = (rec) => (rec.data && rec.data.sessionID ? rec.data.sessionID === sid : true);
     let reconnects = 0;
@@ -1048,7 +1133,7 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
     const reconnectStream = () => {
       reconnects++;
       log.wrn('oc', `stream event putus tanpa data (ke-${reconnects}) — reconnect SSE`);
-      stream = openEventStream(port, password, streamFilter);
+      stream = openEventStream(port, password, streamFilter, observe);
       usedStream = stream;
       return stream;
     };
@@ -1079,7 +1164,7 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
       const timer = setTimeout(() => reject(new Error('timeout menunggu session.execution terminal')), config.requestTimeoutMs * 12);
       // consumed persists across phases; only session generation events
       // shorten the cold-start budget. Global plugin events are unrelated.
-      let lastEventTime = Date.now();
+      let lastEventTime = performance.now();
       let lastSessionEvent = 'none';
       let silenceTimer = null;
       let phaseFinished = false;
@@ -1123,12 +1208,12 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
               pump(); // pompa ulang dengan stream baru
               return;
             }
-            log.wrn('oc', `diam ${Date.now() - lastEventTime}ms > ${Math.round(budget / 1000)}s tanpa terminal (version=${entry.version} last=${lastSessionEvent} firstEvent=${firstEvent} openTools=${openTools}${postCompaction ? ', pasca-compaction' : ''}) — run dinyatakan macet`);
+            log.wrn('oc', `diam ${Math.round(performance.now() - lastEventTime)}ms > ${Math.round(budget / 1000)}s tanpa terminal (version=${entry.version} last=${lastSessionEvent} firstEvent=${firstEvent} openTools=${openTools}${postCompaction ? ', pasca-compaction' : ''}) — run dinyatakan macet`);
             clearTimeout(timer);
             silenceTimer = null;
             resolve();
           }
-        }, Math.max(1, budget - (Date.now() - lastEventTime)));
+        }, Math.max(1, budget - (performance.now() - lastEventTime)));
       };
       const pump = () => {
         if (phaseFinished) return;
@@ -1160,7 +1245,8 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
           while (consumed < stream.events.length) {
             const rec = stream.events[consumed++];
             if (!isRunActivity(rec)) continue;
-            lastEventTime = Date.now();
+            trace?.first('first_session_event', { eventType: rec.type });
+            lastEventTime = performance.now();
             lastSessionEvent = rec.type;
             if (isGenerationProgress(rec)) firstEvent = false;
             if (isTerminalEvent(rec)) {
@@ -1195,8 +1281,8 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
                 // Some 1.19.x builds expose /wait but return 503 because that
                 // runtime service is absent. Its active snapshot still works.
                 if (response.status === 503 && caps.activePath) {
-                  const deadline = Date.now() + 15000;
-                  while (!phaseFinished && Date.now() < deadline && !idleSignal.aborted) {
+                  const deadline = performance.now() + 15000;
+                  while (!phaseFinished && performance.now() < deadline && !idleSignal.aborted) {
                     const active = await ocRequest(port, password, 'GET', caps.activePath, null, 2000, idleSignal);
                     try {
                       const body = JSON.parse(active.body);
@@ -1247,9 +1333,12 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
         // Request execution explicitly when the discovered schema supports it.
         const payload = { ...(caps.promptEnvelope ? { prompt: { text } } : { text }),
           ...(caps.promptResume ? { resume: true } : {}) };
+        stage('prompt_send');
         const pr = await ocRequest(port, password, 'POST', `/api/session/${sid}/prompt`, payload, 30000, signal);
         if (signal && signal.aborted) throw new Error('dibatalkan');
         if (pr.status === 200 || pr.status === 201) {
+          trace?.mark('prompt_ack', { status: pr.status });
+          stage('waiting');
           log.dbg('oc', `prompt terkirim sid=${sid}, status=${pr.status} envelope=${!!caps.promptEnvelope}${i ? ' (setelah self-heal)' : ''}`);
           return;
         }
@@ -1342,6 +1431,7 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
     try {
       return await runAttempt(attempt);
     } catch (e) {
+      sessionReason = 'previous_attempt_failed';
       log.err('oc', 'run gagal — serve dibuang agar respawn bersih:', e.message);
       await killServe();
       // Sesi yang setengah jalan tidak dipercaya → buang sid agar sesi baru.
@@ -1359,6 +1449,7 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
 }
 
 module.exports = {
+  prewarmEngine,
   engineHealth,
   runOcChat,
   ocBundleAvailable,

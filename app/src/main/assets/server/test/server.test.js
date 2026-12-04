@@ -119,6 +119,25 @@ test('HTTP chat rejects invalid model options before opening SSE', async (t) => 
   }
 });
 
+test('HTTP prewarm validates options without messages and never falls back to provider generation', async (t) => {
+  const gw = await startMockGateway([]);
+  t.after(() => gw.close());
+  useGateways({ apinex: gw });
+  const srv = require('../server').start();
+  t.after(() => new Promise((resolve) => srv.close(resolve)));
+  await new Promise((resolve) => srv.on('listening', resolve));
+  const url = `http://127.0.0.1:${srv.address().port}/api/engine/prewarm`;
+  const headers = { 'x-sachet-key': 'sk-test-123', 'content-type': 'application/json' };
+  const invalid = await fetch(url, { method: 'POST', headers,
+    body: JSON.stringify({ model: 'test-mini', options: { temperature: true } }) });
+  assert.equal(invalid.status, 400);
+  const missing = await fetch(url, { method: 'POST', headers,
+    body: JSON.stringify({ model: 'test-mini' }) });
+  assert.equal(missing.status, 503);
+  assert.match((await missing.json()).error, /opencode/i);
+  assert.equal(gw.requests.length, 0);
+});
+
 test('HTTP server: unknown provider is rejected with 400', async (t) => {
   const gw = await startMockGateway([]);
   t.after(() => gw.close());

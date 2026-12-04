@@ -367,6 +367,29 @@ class AgentApi(private val port: () -> Int) {
      *  restarting). Both are retryable once the server is healthy again. */
     enum class ErrorKind { EOF, CONNECT, HTTP }
 
+    /** Prepare the configured engine without creating a session or sending a prompt. */
+    fun prewarm(apiKey: String, provider: Provider, model: String, options: JsonObject?, workdir: String?): Call {
+        val body = kotlinx.serialization.json.buildJsonObject {
+            put("model", JsonPrimitive(model))
+            if (options != null) put("options", options)
+            if (workdir != null) put("workdir", JsonPrimitive(workdir))
+        }
+        val request = Request.Builder().url(baseUrl() + "/api/engine/prewarm")
+            .header("X-Sachet-Key", apiKey).header("X-Sachet-Provider", provider.id)
+            .header("X-Sachet-Base-Url", provider.baseUrl)
+            .post(body.toString().toRequestBody("application/json".toMediaType())).build()
+        return sseClient.newCall(request).also { call ->
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (!call.isCanceled()) Logx.d("api", "prewarm gagal: ${e.javaClass.simpleName}")
+                }
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { Logx.d("api", "prewarm HTTP ${it.code}") }
+                }
+            })
+        }
+    }
+
     /**
      * POST /api/chat and stream agent events. [onEvent] runs on an IO thread.
      * The returned Call can be cancelled to abort the run.
@@ -381,10 +404,12 @@ class AgentApi(private val port: () -> Int) {
         workdir: String? = null,
         sessionId: String? = null,
         agent: String = "build",
+        trace: ChatTrace? = null,
         onEvent: (JsonObject) -> Unit,
         onError: (String, ErrorKind) -> Unit,
         onClosed: () -> Unit,
     ): Call {
+        trace?.mark("serialize_start")
         val body = kotlinx.serialization.json.buildJsonObject {
             if (sessionId != null) put("sessionId", JsonPrimitive(sessionId))
             put("model", JsonPrimitive(model))
@@ -400,15 +425,19 @@ class AgentApi(private val port: () -> Int) {
             if (!workdir.isNullOrBlank()) put("workdir", JsonPrimitive(workdir))
         }
         val wire = json.encodeToString(kotlinx.serialization.json.JsonElement.serializer(), body)
+        trace?.mark("serialize_end", "characters=${wire.length} messages=${messages.size}")
         val req = Request.Builder()
             .url(baseUrl() + "/api/chat")
             .header("X-Sachet-Key", apiKey)
             .header("X-Sachet-Provider", provider.id)
             .header("X-Sachet-Base-Url", provider.baseUrl)
+            .header("X-Sachet-Request-Id", trace?.requestId.orEmpty())
+            .header("X-Sachet-Attempt-Id", trace?.attemptId.orEmpty())
             .post(wire.toRequestBody("application/json".toMediaType()))
             .build()
 
         val call = sseClient.newCall(req)
+        trace?.mark("http_start")
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 if (!call.isCanceled()) {
@@ -419,6 +448,7 @@ class AgentApi(private val port: () -> Int) {
             }
 
             override fun onResponse(call: Call, response: Response) {
+                trace?.mark("headers", "status=${response.code}")
                 response.use {
                     if (!it.isSuccessful) {
                         val body = runCatching { it.body.string() }.getOrDefault("")
@@ -431,7 +461,14 @@ class AgentApi(private val port: () -> Int) {
                     }
                     try {
                         val reader = it.body.byteStream().bufferedReader()
-                        consumeSseEvents(reader, { call.isCanceled() }, onEvent)
+                        consumeSseEvents(reader, { call.isCanceled() }) { ev ->
+                            val type = ev["type"]?.jsonPrimitive?.content
+                            if (type in listOf("think", "text") && !ev["delta"]?.jsonPrimitive?.content.isNullOrEmpty()) {
+                                trace?.first("first_delta")
+                                trace?.first(if (type == "think") "first_reasoning" else "first_text")
+                            }
+                            onEvent(ev)
+                        }
                     } catch (e: Exception) {
                         if (!call.isCanceled()) {
                             Logx.e("api", "chat stream putus saat membaca (${e.javaClass.simpleName}: ${e.message?.take(120)})")

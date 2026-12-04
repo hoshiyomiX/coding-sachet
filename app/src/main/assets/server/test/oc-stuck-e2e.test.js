@@ -15,7 +15,7 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 
-function mockServe(handlers, { schema, waitUnavailable = false, onWait, onSwitch } = {}) {
+function mockServe(handlers, { schema, waitUnavailable = false, onWait, onSwitch, onSchema } = {}) {
   const state = { events: [], listeners: new Set(), sid: null, interrupted: 0 };
   const srv = http.createServer((req, res) => {
     // SSE HARUS di-attach sinkron di level request, BUKAN di dalam
@@ -36,6 +36,8 @@ function mockServe(handlers, { schema, waitUnavailable = false, onWait, onSwitch
       const url = req.url;
       if (url === '/api/session/active') { res.writeHead(200); res.end('{"data":{}}'); return; }
       if (url === '/openapi.json') {
+        state.schemaRequests = (state.schemaRequests || 0) + 1;
+        if (onSchema) { onSchema(req, res); return; }
         // Default mock advertises POST /agent. Capability does not depend on version.
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify(schema || { openapi: '3.0.0', info: { version: '2.4.2' }, paths: { '/api/session/{id}/agent': { post: {} } } }));
@@ -47,6 +49,7 @@ function mockServe(handlers, { schema, waitUnavailable = false, onWait, onSwitch
         return;
       }
       if (url === '/api/session' && req.method === 'POST') {
+        state.sessions = (state.sessions || 0) + 1;
         state.sid = 'ses_mock' + crypto.randomBytes(4).toString('hex');
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ data: { id: state.sid } }));
@@ -85,7 +88,7 @@ async function runChat(port, { messages, executor, agent, version, exercise, for
   const proxy = [
     'const http=require("http");',
     `const target={host:"127.0.0.1",port:${port}};`,
-    'if (process.argv.includes("--version")) { console.log("opencode v' + (version || '2.4.2') + '"); process.exit(0); }',
+    'if (process.argv.includes("--version")) { require("fs").appendFileSync(require("path").join(process.env.SACHET_OC_STATE_DIR,"versions.txt"),"probe\\n"); console.log("opencode v' + (version || '2.4.2') + '"); process.exit(0); }',
     'const fs=require("fs"),path=require("path");const cfg=process.env.XDG_CONFIG_HOME;fs.appendFileSync(path.join(process.env.SACHET_OC_STATE_DIR,"boots.jsonl"),fs.readFileSync(path.join(cfg,"opencode","opencode.json"),"utf8").replace(/\\n/g,"")+"\\n");',
     'const args=process.argv;const i=args.indexOf("--port");const listen=args[i+1];',
     ...(forcePortCollision ? [
@@ -117,11 +120,14 @@ async function runChat(port, { messages, executor, agent, version, exercise, for
       apiKey: 'k', providerId: 'ngodeai', model: 'm', workdir,
       messages: [{ role: 'user', content: 'halo' }], emit: () => {}, ...overrides,
     });
+    const prewarm = (overrides = {}) => oc.prewarmEngine({
+      apiKey: 'k', providerId: 'ngodeai', model: 'm', workdir, ...overrides,
+    });
     const switchVersion = async (nextVersion) => {
       await oc.killServe();
       fs.writeFileSync(bin, fs.readFileSync(bin, 'utf8').replace(/opencode v\d+\.\d+\.\d+/, `opencode v${nextVersion}`));
     };
-    try { return await exercise({ run, dir, workdir, switchVersion }); }
+    try { return await exercise({ run, prewarm, health: oc.engineHealth, dir, workdir, switchVersion }); }
     finally { await oc.killServe(); }
   }
   const events = [];
@@ -143,6 +149,129 @@ async function runChat(port, { messages, executor, agent, version, exercise, for
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 describe('T-ML71 E2E flow', () => {
+  test('wall-clock jumps do not expire engine startup or generation budgets', async () => {
+    const { srv, port, emit } = await mockServe((body, st, res) => {
+      res.end();
+      setTimeout(() => emit({ type: 'session.execution.succeeded', data: { sessionID: st.requestSid } }), 40);
+    });
+    const clock = Date.now;
+    let jumps = 0;
+    Date.now = () => clock() + (++jumps * 3_600_000);
+    try {
+      await runChat(port, { exercise: async ({ run }) => { await run(); } });
+    } finally { Date.now = clock; srv.close(); }
+  });
+
+  test('health and concurrent prewarm/chat share startup; warm reuse and installation invalidation', async () => {
+    let prompts = 0;
+    const { srv, port, emit, state } = await mockServe((body, st, res) => {
+      prompts++;
+      res.end();
+      setTimeout(() => emit({ type: 'session.execution.succeeded', data: { sessionID: st.requestSid } }), 30);
+    });
+    try {
+      await runChat(port, { exercise: async ({ run, prewarm, health, dir, switchVersion }) => {
+        const count = (file) => fs.existsSync(path.join(dir, file))
+          ? fs.readFileSync(path.join(dir, file), 'utf8').trim().split('\n').length : 0;
+        assert.equal((await health()).live, false);
+        assert.equal(count('boots.jsonl'), 0, 'health never starts a disposable serve');
+        const warming = prewarm();
+        const chat = run();
+        await Promise.all([warming, chat, health()]);
+        assert.equal(prompts, 1, 'prewarm sends no prompt');
+        assert.equal(state.sessions, 1, 'prewarm creates no session');
+        assert.equal(count('boots.jsonl'), 1);
+        assert.equal(count('versions.txt'), 1);
+        assert.equal(state.schemaRequests, 1);
+        assert.equal((await health()).live, true);
+        await prewarm();
+        await run({ model: 'different-model' });
+        assert.equal(count('boots.jsonl'), 2, 'configuration change restarts the single serve');
+        assert.equal(state.schemaRequests, 1, 'successful capabilities cached by installation');
+        await switchVersion('1.19.6');
+        await prewarm();
+        assert.equal(count('versions.txt'), 2, 'installation change invalidates version');
+        assert.equal(state.schemaRequests, 2, 'installation change invalidates capabilities');
+        assert.equal(prompts, 2);
+      } });
+    } finally { srv.close(); }
+  });
+
+  test('Stop during prewarm discovery cleans startup and the next chat succeeds', async () => {
+    let discovery;
+    const entered = new Promise((resolve) => { discovery = resolve; });
+    let schemas = 0;
+    const { srv, port, emit } = await mockServe((body, st, res) => {
+      res.end();
+      setTimeout(() => emit({ type: 'session.execution.succeeded', data: { sessionID: st.requestSid } }), 30);
+    }, { onSchema: (req, res) => {
+      schemas++;
+      if (schemas === 1) { discovery(); return; }
+      res.end(JSON.stringify({ paths: { '/api/session/{id}/agent': { post: {} } } }));
+    } });
+    try {
+      await runChat(port, { exercise: async ({ prewarm, run, dir }) => {
+        const controller = new AbortController();
+        const warming = prewarm({ signal: controller.signal });
+        await entered;
+        controller.abort();
+        await assert.rejects(warming, /dibatalkan/);
+        await run();
+        assert.equal(fs.readFileSync(path.join(dir, 'boots.jsonl'), 'utf8').trim().split('\n').length, 2);
+        assert.equal(schemas, 2, 'aborted discovery is never cached');
+      } });
+    } finally { srv.close(); }
+  });
+
+  test('idle release stops the process; next warmup reuses only installation metadata', async () => {
+    const previous = process.env.SACHET_OC_IDLE_MS;
+    process.env.SACHET_OC_IDLE_MS = '80';
+    const { srv, port, state } = await mockServe(() => assert.fail('prewarm must not prompt'));
+    try {
+      await runChat(port, { exercise: async ({ prewarm, health, dir }) => {
+        await prewarm();
+        assert.equal((await health()).live, true);
+        const deadline = Date.now() + 3000;
+        while ((await health()).live && Date.now() < deadline) await sleep(20);
+        assert.equal((await health()).live, false);
+        await prewarm();
+        assert.equal(state.sessions || 0, 0);
+        assert.equal(fs.readFileSync(path.join(dir, 'boots.jsonl'), 'utf8').trim().split('\n').length, 2);
+        assert.equal(fs.readFileSync(path.join(dir, 'versions.txt'), 'utf8').trim().split('\n').length, 1);
+        assert.equal(state.schemaRequests, 1);
+      } });
+    } finally {
+      if (previous === undefined) delete process.env.SACHET_OC_IDLE_MS;
+      else process.env.SACHET_OC_IDLE_MS = previous;
+      srv.close();
+    }
+  });
+
+  test('first output is timed at event arrival even before a delayed prompt acknowledgement', async () => {
+    const marks = [];
+    const { srv, port, emit } = await mockServe((body, st, res) => {
+      setTimeout(() => emit({ type: 'session.text.delta', data: {
+        sessionID: st.requestSid, assistantMessageID: 'early', delta: 'early output',
+      } }), 40);
+      setTimeout(() => {
+        res.end();
+        emit({ type: 'session.step.ended', data: { sessionID: st.requestSid,
+          assistantMessageID: 'early', text: 'early output', finish: 'stop' } });
+        emit({ type: 'session.execution.succeeded', data: { sessionID: st.requestSid } });
+      }, 160);
+    });
+    const seen = new Set();
+    const trace = { mark: (stage) => marks.push(stage), first: (stage) => {
+      if (!seen.has(stage)) { seen.add(stage); marks.push(stage); }
+    } };
+    try {
+      await runChat(port, { exercise: async ({ run }) => { await run({ trace }); } });
+      assert.ok(marks.indexOf('first_text') > marks.indexOf('prompt_send'));
+      assert.ok(marks.indexOf('first_text') < marks.indexOf('prompt_ack'));
+      assert.equal(marks.filter((stage) => stage === 'first_text').length, 1);
+    } finally { srv.close(); }
+  });
+
   test('upstream receives sampling for both models; fork rejects it before prompts and supports defaults', async () => {
     let prompts = 0;
     const { srv, port, emit } = await mockServe((body, st, res) => {
@@ -598,8 +727,10 @@ describe('T-ML71 E2E flow', () => {
     });
     const { events, added } = await runChat(port);
     srv.close();
-    const types = events.map((e) => e.type);
-    assert.deepStrictEqual(types, ['think', 'text', 'tool', 'toolend', 'message', 'toolresult', 'text', 'message', 'usage', 'done']);
+    const types = events.filter((e) => e.type !== 'status').map((e) => e.type);
+    assert.deepStrictEqual(types, ['model', 'think', 'text', 'tool', 'toolend', 'message', 'toolresult', 'text', 'message', 'usage', 'done']);
+    assert.deepStrictEqual(events.filter((e) => e.type === 'status').map((e) => e.stage),
+      ['engine', 'session', 'prompt_send', 'waiting']);
     assert.strictEqual(added.filter((m) => m.role === 'assistant').length, 2);
     assert.ok(state.interrupted === 0, 'flow normal tidak perlu interrupt');
   });
@@ -625,7 +756,9 @@ describe('T-ML71 E2E flow', () => {
     const { events } = await runChat(port);
     srv.close();
     assert.strictEqual(state.interrupted, 1, 'interrupt zombie terkirim otomatis');
-    assert.deepStrictEqual(events.map((e) => e.type), ['text', 'message', 'done']);
+    assert.deepStrictEqual(events.filter((e) => e.type !== 'status').map((e) => e.type), ['model', 'text', 'message', 'done']);
+    assert.deepStrictEqual(events.filter((e) => e.type === 'status').map((e) => e.stage),
+      ['engine', 'session', 'prompt_send', 'prompt_send', 'waiting']);
   });
 
 
@@ -679,7 +812,7 @@ describe('T-ML71 E2E flow', () => {
     assert.strictEqual(state.models || 0, 0, 'no model switch after tools');
     assert.strictEqual(state.agents, 1, 'only explicit Plan selection');
     assert.ok(events.some((e) => e.type === 'model' && e.role === 'orchestrator' && e.model === 'm'));
-    const types = events.map((e) => e.type);
+    const types = events.filter((e) => e.type !== 'status').map((e) => e.type);
     assert.deepStrictEqual(types, ['model', 'think', 'tool', 'toolend', 'message', 'toolresult', 'done']);
   });
 
@@ -706,7 +839,7 @@ describe('T-ML71 E2E flow', () => {
     const { events } = await runChat(port);
     srv.close();
     assert.strictEqual(state.interrupted, 0, 'run TIDAK salah di-interrupt');
-    assert.deepStrictEqual(events.map((e) => e.type), ['text', 'message', 'done'], 'jawaban utuh sampai done');
+    assert.deepStrictEqual(events.filter((e) => e.type !== 'status').map((e) => e.type), ['model', 'text', 'message', 'done'], 'jawaban utuh sampai done');
   });
 
   // Bukti lapangan v2.4.2 (logcat-133905): SSE putus tanpa data → dulu
@@ -732,7 +865,7 @@ describe('T-ML71 E2E flow', () => {
     });
     const { events } = await runChat(port);
     srv.close();
-    assert.deepStrictEqual(events.map((e) => e.type), ['text', 'message', 'done'], 'run pulih via reconnect, tidak gagal');
+    assert.deepStrictEqual(events.filter((e) => e.type !== 'status').map((e) => e.type), ['model', 'text', 'message', 'done'], 'run pulih via reconnect, tidak gagal');
   });
 
   // (Audit rancu 2026-11-29, pola hang logcat 144758/151104): orchestrator
@@ -828,6 +961,6 @@ describe('T-ML71 E2E flow', () => {
     assert.strictEqual(state.models || 0, 0);
     assert.strictEqual(seenPrompts.length, 0);
     assert.ok(events.some((e) => e.type === 'error' && /tidak didukung/.test(e.message)));
-    assert.deepStrictEqual(events.map((e) => e.type), ['error', 'done']);
+    assert.deepStrictEqual(events.filter((e) => e.type !== 'status').map((e) => e.type), ['error', 'done']);
   });
 });
