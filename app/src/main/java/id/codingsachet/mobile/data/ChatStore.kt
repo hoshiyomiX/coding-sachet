@@ -36,6 +36,8 @@ data class Msg(
      *  null = pesan lama / tidak diketahui. Disimpan bersama Msg agar
      *  label tetap benar walau konfigurasi JSON dual-model berubah. */
     val modelRole: String? = null,
+    /** Explicit tool completion status; old history may not have this evidence. */
+    val toolOk: Boolean? = null,
 )
 
 @Serializable

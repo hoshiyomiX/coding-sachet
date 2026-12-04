@@ -1,139 +1,159 @@
 package id.codingsachet.mobile.ui.components
 
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withLink
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import id.codingsachet.mobile.Graph
+import id.codingsachet.mobile.ui.LocalStrings
 
-/**
- * Lightweight message renderer: fenced code blocks in monospace cards,
- * inline `code`, **bold** and # headings; anything fancier stays as plain text.
- */
 @Composable
 fun Markdownish(text: String) {
-    val codeBg = MaterialTheme.colorScheme.surfaceVariant
-    val codeColor = MaterialTheme.colorScheme.onSurfaceVariant
-    val textStyle = MaterialTheme.typography.bodyMedium
-
-    Column {
-        val blocks = splitFences(text)
-        for (b in blocks) {
-            if (b.second) {
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = codeBg,
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
+    val blocks = remember(text) { parseMarkdown(text) }
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        blocks.forEach { block ->
+            when (block.kind) {
+                "code" -> CodePanel(block.text, block.label.ifBlank { "code" })
+                "rule" -> HorizontalDivider(Modifier.padding(vertical = 6.dp))
+                "list" -> Row(
+                    Modifier.padding(start = block.level.coerceAtMost(6).times(12).dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Column(Modifier.padding(10.dp)) {
-                        if (b.first.isNotBlank()) {
-                            Text(
-                                b.first.trimEnd(),
-                                fontFamily = FontFamily.Monospace,
-                                style = MaterialTheme.typography.bodySmall,
-                                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                            )
+                    Text(if (block.label in listOf("-", "*", "+")) "•" else block.label,
+                        color = MaterialTheme.colorScheme.primary)
+                    RichText(block.text, Modifier.weight(1f))
+                }
+                "quote" -> Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("▎", color = MaterialTheme.colorScheme.primary)
+                    RichText(block.text, Modifier.weight(1f))
+                }
+                "heading" -> SelectionContainer {
+                    Text(inlineMarkdown(block.text),
+                        style = when (block.level) {
+                            1 -> MaterialTheme.typography.titleLarge
+                            2 -> MaterialTheme.typography.titleMedium
+                            else -> MaterialTheme.typography.titleSmall
+                        }, fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(top = 6.dp))
+                }
+                else -> RichText(block.text)
+            }
+        }
+    }
+}
+
+@Composable
+private fun RichText(text: String, modifier: Modifier = Modifier) {
+    SelectionContainer(modifier) {
+        Text(inlineMarkdown(text), style = MaterialTheme.typography.bodyMedium)
+    }
+}
+
+/** Shared code/output surface; full contents remain selectable and copyable. */
+@Composable
+internal fun CodePanel(text: String, label: String, modifier: Modifier = Modifier) {
+    val clipboard = LocalClipboardManager.current
+    val s = LocalStrings.current
+    var visibleCharacters by remember { mutableIntStateOf(12000) }
+    Surface(modifier.fillMaxWidth(), shape = RoundedCornerShape(10.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
+        Column {
+            Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp),
+                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                Text(label, style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+                TextButton(onClick = { clipboard.setText(AnnotatedString(text)) }) { Text(s.copyMessage) }
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            SelectionContainer {
+                Text(text.take(visibleCharacters).ifEmpty { if (Graph.prefs.lang == "en") "(empty)" else "(kosong)" },
+                    fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.horizontalScroll(rememberScrollState()).padding(12.dp))
+            }
+            if (text.length > visibleCharacters) {
+                TextButton(onClick = { visibleCharacters = (visibleCharacters + 12000).coerceAtMost(text.length) }) {
+                    Text(if (Graph.prefs.lang == "en") "Show more · ${text.length - visibleCharacters} characters remaining"
+                        else "Tampilkan lagi · ${text.length - visibleCharacters} karakter tersisa")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun inlineMarkdown(text: String): AnnotatedString {
+    val colors = MaterialTheme.colorScheme
+    return buildAnnotatedString {
+        fun render(value: String, depth: Int = 0) {
+            if (depth > 8) { append(value); return }
+            var i = 0
+            while (i < value.length) {
+                val marker = when {
+                    value.startsWith("**", i) -> "**"
+                    value.startsWith("__", i) -> "__"
+                    value[i] == '`' -> "`"
+                    value[i] == '*' -> "*"
+                    else -> null
+                }
+                if (value[i] == '\\' && i + 1 < value.length && value[i + 1] in "\\`*_[]()") {
+                    append(value[i + 1]); i += 2; continue
+                }
+                if (marker != null) {
+                    val end = value.indexOf(marker, i + marker.length)
+                    if (end > i + marker.length) {
+                        val content = value.substring(i + marker.length, end)
+                        withStyle(when (marker) {
+                            "`" -> SpanStyle(fontFamily = FontFamily.Monospace, background = colors.surfaceVariant)
+                            "*" -> SpanStyle(fontStyle = FontStyle.Italic)
+                            else -> SpanStyle(fontWeight = FontWeight.Bold)
+                        }) { if (marker == "`") append(content) else render(content, depth + 1) }
+                        i = end + marker.length; continue
+                    }
+                }
+                if (value[i] == '[') {
+                    val labelEnd = value.indexOf("](", i + 1)
+                    val urlEnd = if (labelEnd >= 0) value.indexOf(')', labelEnd + 2) else -1
+                    if (urlEnd >= 0) {
+                        val url = safeMarkdownUrl(value.substring(labelEnd + 2, urlEnd))
+                        if (url != null) {
+                            withLink(LinkAnnotation.Url(url, TextLinkStyles(SpanStyle(color = colors.primary, textDecoration = TextDecoration.Underline)))) {
+                                render(value.substring(i + 1, labelEnd), depth + 1)
+                            }
+                            i = urlEnd + 1; continue
                         }
                     }
                 }
-            } else if (b.first.isNotBlank()) {
-                HeadingOrText(b.first, textStyle, codeColor)
+                append(value[i++])
             }
         }
-    }
-}
-
-/** One text block: lines starting with 1–4 # render as bold small titles,
- *  everything else keeps the body style with inline markup. */
-@Composable
-private fun HeadingOrText(block: String, textStyle: TextStyle, codeColor: Color) {
-    val heading = Regex("^(#{1,4})\\s+(.+)$")
-    val lines = block.split('\n')
-    Column {
-        for ((i, line) in lines.withIndex()) {
-            val h = heading.find(line)
-            when {
-                h != null -> Text(h.groupValues[2], style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                line.isBlank() && i == lines.lastIndex -> Unit // no trailing spacer
-                else -> Text(inline(line, codeColor), style = textStyle)
-            }
-        }
-    }
-}
-
-/** Split by ``` fences → (content, isCode) blocks. */
-private fun splitFences(text: String): List<Pair<String, Boolean>> {
-    val out = ArrayList<Pair<String, Boolean>>()
-    var i = 0
-    var start = 0
-    var inCode = false
-    while (i < text.length) {
-        if (text.startsWith("```", i)) {
-            if (!inCode && i > start) out.add(text.substring(start, i) to false)
-            if (inCode) out.add(text.substring(start, i) to true)
-            inCode = !inCode
-            // skip the fence and an optional language tag on the same line
-            var j = i + 3
-            if (!inCode) {
-                // closing fence: continue right after it
-            } else {
-                while (j < text.length && text[j] != '\n') j++
-            }
-            i = if (j < text.length && text[j] == '\n') j + 1 else j
-            start = i
-        } else {
-            i++
-        }
-    }
-    if (start < text.length) out.add(text.substring(start) to inCode)
-    return out
-}
-
-/** Inline `code` and **bold** → AnnotatedString. */
-private fun inline(text: String, codeColor: androidx.compose.ui.graphics.Color): AnnotatedString = buildAnnotatedString {
-    var i = 0
-    while (i < text.length) {
-        when {
-            text.startsWith("`", i) -> {
-                val end = text.indexOf('`', i + 1)
-                if (end > i) {
-                    withStyle(SpanStyle(fontFamily = FontFamily.Monospace, color = codeColor)) {
-                        append(text.substring(i + 1, end))
-                    }
-                    i = end + 1
-                } else {
-                    append(text[i]); i++
-                }
-            }
-            text.startsWith("**", i) -> {
-                val end = text.indexOf("**", i + 2)
-                if (end > i) {
-                    withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
-                        append(text.substring(i + 2, end))
-                    }
-                    i = end + 2
-                } else {
-                    append(text[i]); i++
-                }
-            }
-            else -> {
-                append(text[i]); i++
-            }
-        }
+        render(text)
     }
 }

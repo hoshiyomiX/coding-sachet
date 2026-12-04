@@ -36,7 +36,7 @@ data class ToolCardUi(
     val name: String,
     val args: String,
     val output: String? = null,
-    val ok: Boolean? = null,   // null = still running
+    val ok: Boolean? = null,   // null = no explicit completion status
     /** No result AND no live run in flight for this call (T-ML31 P2-7):
      *  an interrupted round (e.g. server killed mid-tool) — rendered
      *  "terputus…", never "berjalan…". */
@@ -117,6 +117,8 @@ class ChatEngine(val session: Session) {
     // watchdog, connection dropped mid-connect) must surface an error —
     // silently vanishing reads as "the model never replied".
     private var receivedAnything = false
+    // toolend precedes message, which clears live cards before toolresult arrives.
+    private val completedToolStatus = mutableMapOf<String, Boolean>()
 
     // Assistant rounds that finished THIS run (T-ML37 P1-3): feeds the
     // "terputus setelah N putaran" wording when a run dies mid-flight.
@@ -177,6 +179,7 @@ class ChatEngine(val session: Session) {
         if (busy || text.isBlank() || model.isBlank()) return false
         if (!captureTurn(model, agent)) return false
         session.agent = agent
+        completedToolStatus.clear()
         session.messages += Msg(role = "user", content = text.trim())
         session.model = model
         Graph.chats.autoTitle(session)
@@ -387,6 +390,7 @@ class ChatEngine(val session: Session) {
             }
             "toolend" -> {
                 receivedAnything = true
+                completedToolStatus[ev.str("id")] = ev.boolean("ok")
                 live.value = live.value?.let { l ->
                     l.copy(cards = l.cards.map {
                         if (it.id == ev.str("id")) it.copy(output = ev.str("output"), ok = ev.boolean("ok")) else it
@@ -424,6 +428,7 @@ class ChatEngine(val session: Session) {
                     content = m.str("content"),
                     toolCallId = m.str("toolCallId"),
                     name = m.str("name"),
+                    toolOk = completedToolStatus.remove(m.str("toolCallId")),
                 )
                 persist()
             }
@@ -601,6 +606,7 @@ class ChatEngine(val session: Session) {
         // "[lanjutan]".
         if (!canContinueFromHistory(session.messages, allowText = true)) return false
         if (!captureTurn(session.model, session.agent)) return false
+        completedToolStatus.clear()
         receivedAnything = false
         receivedDone = false
         roundsDone = 0

@@ -1043,6 +1043,27 @@ class CodingSachetUnitTest {
         assertTrue(entries.all { it is ChatEntry.Single })
     }
 
+    @Test
+    fun toolHistoryRetainsExplicitStatusAndLeavesLegacyFileOutputUnknown() {
+        val results = listOf(
+            Msg(role = "tool", content = "file contents", toolCallId = "read"),
+            Msg(role = "tool", content = "permission denied", toolCallId = "failed", toolOk = false),
+            Msg(role = "tool", content = "saved", toolCallId = "write", toolOk = true),
+        )
+        val messages = results.flatMap { result ->
+            listOf(Msg(role = "assistant", toolCalls = listOf(ToolCall(result.toolCallId!!, "read"))), result)
+        }
+        val group = buildChatEntries(messages, results.associateBy { it.toolCallId!! }).single() as ChatEntry.Group
+        assertNull(group.cards[0].ok)
+        assertFalse(group.cards[0].interrupted)
+        assertEquals(false, group.cards[1].ok)
+        assertEquals(true, group.cards[2].ok)
+        val json = Json { ignoreUnknownKeys = true }
+        assertNull(json.decodeFromString<Msg>("""{"role":"tool","content":"old"}""").toolOk)
+        val restored = json.decodeFromString<Msg>(json.encodeToString(results[1]))
+        assertEquals(false, restored.toolOk)
+    }
+
     // ---------- T-ML59: baseline git (dubious ownership di /sdcard) ----------
 
     @Test

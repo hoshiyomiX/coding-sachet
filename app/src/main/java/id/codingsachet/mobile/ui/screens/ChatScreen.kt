@@ -24,10 +24,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDropDown
@@ -70,6 +72,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -79,6 +82,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -251,7 +256,7 @@ fun ChatScreen(
     val msgs = current?.messages ?: emptyList()
 
     // Tool results of the persisted history, keyed by toolCallId.
-    val toolResults = remember(msgs.size) {
+    val toolResults = remember(current?.id, msgs.size) {
         msgs.filter { it.role == "tool" && it.toolCallId != null }.associateBy { it.toolCallId!! }
     }
 
@@ -268,15 +273,44 @@ fun ChatScreen(
     // T-ML58 #2: history dipangkas jadi entri render — barisan pesan
     // assistant bertool TANPA teks (putaran-putaran murni tool engine Pi)
     // diringkas jadi satu grup; pesan bertext/user tampil apa adanya.
-    val entries = remember(msgs.size, busyNow) {
+    val entries = remember(current?.id, msgs.size, busyNow) {
         buildChatEntries(msgs, toolResults, activeCallIds)
     }
 
     val listState = rememberLazyListState()
-    LaunchedEffect(live?.text?.length, live?.cards?.size, live?.thinking?.length, msgs.size) {
-        if (listState.layoutInfo.totalItemsCount > 0) {
-            listState.animateScrollToItem(listState.layoutInfo.totalItemsCount - 1)
+    var followLatest by remember(current?.id) { mutableStateOf(true) }
+    var scrollingToLatest by remember { mutableStateOf(false) }
+    val nearBottom by remember {
+        derivedStateOf {
+            val layout = listState.layoutInfo
+            val last = layout.visibleItemsInfo.lastOrNull()
+            last == null || (last.index == layout.totalItemsCount - 1 &&
+                last.offset + last.size <= layout.viewportEndOffset + 80)
         }
+    }
+    suspend fun scrollToLatest() {
+        scrollingToLatest = true
+        try {
+            withFrameNanos { }
+            val last = listState.layoutInfo.totalItemsCount - 1
+            if (last < 0) return
+            if (listState.layoutInfo.visibleItemsInfo.none { it.index == last }) {
+                listState.scrollToItem(last)
+                withFrameNanos { }
+            }
+            val size = listState.layoutInfo.visibleItemsInfo.lastOrNull { it.index == last }?.size ?: 0
+            listState.scrollToItem(last, size)
+        } finally {
+            scrollingToLatest = false
+        }
+    }
+    LaunchedEffect(listState, current?.id) {
+        snapshotFlow { Triple(listState.isScrollInProgress, nearBottom, scrollingToLatest) }.collect { (scrolling, atBottom, automatic) ->
+            if (!automatic && (scrolling || atBottom)) followLatest = atBottom
+        }
+    }
+    LaunchedEffect(current?.id, live, msgs.size) {
+        if (followLatest) scrollToLatest()
     }
 
     fun newChat(project: String? = null): Session {
@@ -541,7 +575,7 @@ fun ChatScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Surface(
-                                shape = RoundedCornerShape(24.dp),
+                                shape = RoundedCornerShape(16.dp),
                                 color = MaterialTheme.colorScheme.surfaceVariant,
                                 modifier = Modifier.weight(1f),
                             ) {
@@ -557,7 +591,8 @@ fun ChatScreen(
                                         value = input,
                                         onValueChange = { input = it },
                                         textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
-                                        modifier = Modifier.fillMaxWidth(),
+                                        modifier = Modifier.fillMaxWidth().heightIn(min = 24.dp)
+                                            .semantics { contentDescription = s.inputPlaceholder },
                                         maxLines = 6,
                                     )
                                 }
@@ -593,7 +628,10 @@ fun ChatScreen(
                                         // start (e.g. still busy) — it is not lost.
                                         // T-ML72: kirim dengan orchestrator efektif
                                         // (top bar dual-model).
-                                        if (e.send(input, Graph.prefs.orchestratorEffective, selectedAgent)) input = ""
+                                        if (e.send(input, Graph.prefs.orchestratorEffective, selectedAgent)) {
+                                            followLatest = true
+                                            input = ""
+                                        }
                                     },
                                     enabled = input.isNotBlank() && Graph.prefs.orchestratorEffective.isNotBlank(),
                                     modifier = Modifier.size(48.dp),
@@ -634,10 +672,10 @@ fun ChatScreen(
                     LazyColumn(
                         state = listState,
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 20.dp),
+                        verticalArrangement = Arrangement.spacedBy(18.dp),
                     ) {
-                        items(entries) { entry ->
+                        itemsIndexed(entries, key = { index, _ -> "${current?.id}:$index" }) { _, entry ->
                             when (entry) {
                                 is ChatEntry.Single -> MessageBubble(
                                     entry.m,
@@ -665,7 +703,7 @@ fun ChatScreen(
                                 )
                             }
                         }
-                        live?.let { l -> item { LiveBubble(l, onResume = { engine?.continueRun() }) } }
+                        live?.let { l -> item(key = "${current?.id}:live") { LiveBubble(l, onResume = { engine?.continueRun() }) } }
                         // T-ML68 #2: baris lanjut PERMANEN — turun dari history
                         // yang dipersist (bukan live turn), jadi tetap ada
                         // setelah restart app / ganti sesi balik lagi. Muncul
@@ -695,6 +733,22 @@ fun ChatScreen(
                                         }
                                     }
                                 }
+                            }
+                        }
+                    }
+                    if (!nearBottom && !followLatest) {
+                        Surface(
+                            modifier = Modifier.align(Alignment.BottomCenter).padding(12.dp),
+                            shape = RoundedCornerShape(24.dp),
+                            tonalElevation = 6.dp,
+                            shadowElevation = 3.dp,
+                        ) {
+                            TextButton(onClick = {
+                                followLatest = true
+                                scope.launch { scrollToLatest() }
+                            }) {
+                                Icon(Icons.Filled.KeyboardArrowDown, contentDescription = null)
+                                Text(if (Graph.prefs.lang == "en") "Latest response" else "Respons terbaru")
                             }
                         }
                     }
@@ -898,27 +952,24 @@ private fun MessageBubble(
                     color = MaterialTheme.colorScheme.primaryContainer,
                     modifier = Modifier.widthIn(max = 320.dp),
                 ) {
-                    Text(m.content, Modifier.padding(12.dp), style = MaterialTheme.typography.bodyMedium)
+                    SelectionContainer {
+                        Text(m.content, Modifier.padding(12.dp), style = MaterialTheme.typography.bodyMedium)
+                    }
                 }
                 MessageActionRow(onCopy = onCopy, onEdit = onEdit)
             }
         }
         "assistant" -> {
             Column(
-                Modifier.fillMaxWidth().widthIn(max = 520.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 ModelTag(m.model, m.modelRole)
                 ThinkingBlock(m.thinking)
                 if (m.content.isNotBlank()) {
                     // T-ML66: Salin as a compact button under the answer
                     // (long-press menu retired).
-                    Surface(
-                        shape = RoundedCornerShape(16.dp, 16.dp, 16.dp, 4.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant,
-                    ) {
-                        Column(Modifier.padding(12.dp)) { Markdownish(m.content) }
-                    }
+                    Markdownish(m.content)
                     MessageActionRow(onCopy = onCopy, onEdit = null)
                 }
                 m.toolCalls?.let { calls ->
@@ -941,27 +992,20 @@ private fun MessageBubble(
     }
 }
 
-/** T-ML69 #1 (owner order: "labeling untuk orchestrator & executor —
- *  show each model names"): chip kecil di atas gelembung assistant —
- *  peran + nama model yang menulis pesan itu. Executor mendapat warna
- *  berbeda agar pergantian model mid-run terlihat sekilas. Null model
- *  (pesan lama pra-label / pesan non-assistant) = tanpa chip. */
+/** Agent/model attribution shared by history and the live transcript. */
 @Composable
 private fun ModelTag(model: String?, role: String?) {
-    if (model.isNullOrBlank()) return
     val executor = role == ROLE_EXECUTOR
     Surface(
         shape = RoundedCornerShape(6.dp),
-        color = if (executor) MaterialTheme.colorScheme.secondaryContainer
-        else MaterialTheme.colorScheme.surfaceVariant,
+        color = Color.Transparent,
     ) {
         Text(
-            "${if (executor) "Build" else "Plan"} · $model",
-            Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+            if (model.isNullOrBlank()) "OpenCode" else "${when (role) { ROLE_EXECUTOR -> "Build"; ROLE_ORCHESTRATOR -> "Plan"; else -> "OpenCode" }} · $model",
+            Modifier.padding(vertical = 4.dp),
             style = MaterialTheme.typography.labelSmall,
             fontFamily = FontFamily.Monospace,
-            color = if (executor) MaterialTheme.colorScheme.onSecondaryContainer
-            else MaterialTheme.colorScheme.onSurfaceVariant,
+            color = if (executor) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -995,7 +1039,8 @@ private fun MessageActionButton(label: String, icon: ImageVector, onClick: () ->
         Modifier
             .clip(RoundedCornerShape(12.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 4.dp),
+            .heightIn(min = 48.dp)
+            .padding(horizontal = 8.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1020,9 +1065,11 @@ internal fun buildTranscript(
 private fun prettyArgs(args: JsonElement): String =
     runCatching { PrettyJson.encodeToString(JsonElement.serializer(), args) }.getOrDefault(args.toString())
 
-private fun resultOk(m: Msg): Boolean {
-    val first = m.content.lineSequence().firstOrNull() ?: return false
-    return Regex("exit=0(\\D|$)").containsMatchIn(first) || m.content.contains("\"ok\":true")
+private fun resultOk(m: Msg): Boolean? {
+    m.toolOk?.let { return it }
+    val first = m.content.lineSequence().firstOrNull() ?: return null
+    val exit = Regex("^exit=(-?\\d+)(\\D|$)").find(first)?.groupValues?.get(1)?.toIntOrNull()
+    return exit?.let { it == 0 }
 }
 
 /** Kartu UI untuk satu panggilan tool tersimpan (dipakai MessageBubble dan
@@ -1087,7 +1134,7 @@ internal fun buildChatEntries(
 @Composable
 private fun LiveBubble(l: LiveTurn, onResume: () -> Unit = {}) {
     val s = LocalStrings.current
-    Column(Modifier.fillMaxWidth().widthIn(max = 520.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         // T-ML69 #1: chip model yang sedang menulis stream ini — berganti
         // sendiri saat executor mengambil alih (event 'model').
         ModelTag(l.model, l.modelRole)
@@ -1130,12 +1177,7 @@ private fun LiveBubble(l: LiveTurn, onResume: () -> Unit = {}) {
         }
         ThinkingBlock(l.thinking)
         if (l.text.isNotBlank()) {
-            Surface(
-                shape = RoundedCornerShape(16.dp, 16.dp, 16.dp, 4.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant,
-            ) {
-                Column(Modifier.padding(12.dp)) { Markdownish(l.text) }
-            }
+            Markdownish(l.text)
         }
         // T-ML58 #2: kartu putaran BERJALAN — yang sudah selesai dalam
         // giliran ini diringkas; 2 kartu terakhir tetap tampil (yang sedang
@@ -1181,19 +1223,19 @@ private fun LiveBubble(l: LiveTurn, onResume: () -> Unit = {}) {
 @Composable
 private fun ThinkingBlock(thinking: String?) {
     if (thinking.isNullOrBlank()) return
-    var open by remember(thinking) { mutableStateOf(false) }
-    Text(
-        if (open) thinking else LocalStrings.current.thinking + " ▾",
-        fontFamily = FontFamily.Monospace,
-        style = MaterialTheme.typography.labelSmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        maxLines = if (open) 40 else 1,
-        overflow = TextOverflow.Ellipsis,
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable { open = !open }
-            .padding(horizontal = 4.dp, vertical = 2.dp),
-    )
+    var open by remember { mutableStateOf(false) }
+    Column {
+        TextButton(onClick = { open = !open }) {
+            Text(LocalStrings.current.thinking, style = MaterialTheme.typography.labelSmall)
+            Icon(if (open) Icons.Filled.KeyboardArrowDown else Icons.Filled.KeyboardArrowRight,
+                contentDescription = null, modifier = Modifier.size(18.dp))
+        }
+        if (open) SelectionContainer {
+            Text(thinking, style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 12.dp, bottom = 8.dp))
+        }
+    }
 }
 
 /** T-ML72: chip peran di top bar — label peran + model efektif, klik
