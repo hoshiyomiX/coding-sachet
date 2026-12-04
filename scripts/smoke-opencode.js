@@ -20,7 +20,10 @@ const { config } = require('../app/src/main/assets/server/config');
     { kind: 'text', text: 'SACHET_REPLY_OK' },
   ]);
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 90000);
+  // The bridge intentionally allows up to FIRST_EVENT_MS=240s for a cold
+  // engine/provider turn. Keep the smoke guard above that budget so it does
+  // not abort a slow legacy-engine startup before the bridge can decide.
+  const timer = setTimeout(() => controller.abort(), 300000);
   const events = [];
   try {
     const health = await engineHealth();
@@ -81,8 +84,14 @@ const { config } = require('../app/src/main/assets/server/config');
         const functionOutputs = Array.isArray(followUpInput)
           ? followUpInput.filter((item) => item?.type === 'function_call_output')
           : [];
+        const hasMarker = (value) => {
+          if (typeof value === 'string') return value.includes('SACHET_RESPONSES_TOOL_OK');
+          if (Array.isArray(value)) return value.some(hasMarker);
+          if (value && typeof value === 'object') return Object.values(value).some(hasMarker);
+          return false;
+        };
         const hasExpectedToolOutput = functionOutputs.some((item) =>
-          item.call_id === 'responses-smoke-tool' && String(item.output).includes('SACHET_RESPONSES_TOOL_OK'));
+          item.call_id === 'responses-smoke-tool' && hasMarker(item.output));
         // Keep diagnostics structural: a CI failure should tell us whether
         // the provider omitted the output, changed the call id, or encoded
         // output differently, without dumping prompt or provider payloads.
@@ -93,7 +102,11 @@ const { config } = require('../app/src/main/assets/server/config');
           functionOutputs: functionOutputs.map((item) => ({
             callId: typeof item.call_id === 'string' ? item.call_id.slice(0, 100) : null,
             outputType: Array.isArray(item.output) ? 'array' : typeof item.output,
-            outputHasToolMarker: String(item.output ?? '').includes('SACHET_RESPONSES_TOOL_OK'),
+            outputArrayLength: Array.isArray(item.output) ? item.output.length : null,
+            outputItemTypes: Array.isArray(item.output)
+              ? item.output.slice(0, 10).map((part) => typeof part?.type === 'string' ? part.type : typeof part)
+              : [],
+            outputHasToolMarker: hasMarker(item.output),
             outputKeys: item.output && typeof item.output === 'object' && !Array.isArray(item.output)
               ? Object.keys(item.output).slice(0, 20) : [],
           })),
