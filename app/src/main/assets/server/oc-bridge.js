@@ -498,7 +498,7 @@ async function detectCaps(port, password, version, signal) {
 }
 
 /** Pastikan serve untuk kunci ini hidup & sehat. Melempar bila biner hilang. */
-async function ensureServe({ apiKey, providerId, providerBaseUrl, model, executor, workdir, options, signal }) {
+async function ensureServe({ apiKey, providerId, providerBaseUrl, model, executor, workdir, options, signal, portRetry = 0 }) {
   if (signal && signal.aborted) throw new Error('dibatalkan');
   const key = sessionKey(providerId, model, executor, workdir, sha(apiKey).slice(0, 12), providerBaseUrl);
   const keyhash = sha(key).slice(0, 16);
@@ -557,7 +557,16 @@ async function ensureServe({ apiKey, providerId, providerBaseUrl, model, executo
     if (spawnError) { await killServe(); throw new Error(`OpenCode gagal dimulai: ${spawnError.message}`); }
     if (proc.exitCode !== null) {
       await killServe();
-      throw new Error(`opencode serve keluar saat boot (kode ${proc.exitCode})${errTail ? ' — ' + errTail.slice(-300) : ''}`);
+      const detail = `opencode serve keluar saat boot (kode ${proc.exitCode})${errTail ? ' — ' + errTail.slice(-300) : ''}`;
+      // freePort() must close its temporary socket before OpenCode can bind,
+      // leaving a small TOCTOU window. Another local process can claim that
+      // port in between; retry with a new port instead of failing the chat.
+      if (/EADDRINUSE/.test(detail) && portRetry < 3) {
+        log.wrn('oc', `port ${port} keburu dipakai proses lain — pilih port baru (${portRetry + 1}/3)`);
+        await waitAbortable(100, signal);
+        return ensureServe({ apiKey, providerId, providerBaseUrl, model, executor, workdir, options, signal, portRetry: portRetry + 1 });
+      }
+      throw new Error(detail);
     }
     if (await engineResponds(port, password, signal)) {
       // Probe kemampuan sekali; gagal/tidak meyakinkan → default konservatif.

@@ -78,7 +78,7 @@ function mockServe(handlers, { schema, waitUnavailable = false, onWait, onSwitch
   return new Promise((resolve) => srv.listen(0, '127.0.0.1', () => resolve({ srv, emit, state, port: srv.address().port })));
 }
 
-async function runChat(port, { messages, executor, agent, version, exercise } = {}) {
+async function runChat(port, { messages, executor, agent, version, exercise, forcePortCollision = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-e2e-'));
   // "biner opencode" palsu: proxy HTTP yang meneruskan semua request ke mock
   // serve di `port` (bridge spawn proses ini dan memakai port dari --port).
@@ -88,6 +88,10 @@ async function runChat(port, { messages, executor, agent, version, exercise } = 
     'if (process.argv.includes("--version")) { console.log("opencode v' + (version || '2.4.2') + '"); process.exit(0); }',
     'const fs=require("fs"),path=require("path");const cfg=process.env.XDG_CONFIG_HOME;fs.appendFileSync(path.join(process.env.SACHET_OC_STATE_DIR,"boots.jsonl"),fs.readFileSync(path.join(cfg,"opencode","opencode.json"),"utf8").replace(/\\n/g,"")+"\\n");',
     'const args=process.argv;const i=args.indexOf("--port");const listen=args[i+1];',
+    ...(forcePortCollision ? [
+      'const collision=path.join(process.env.SACHET_OC_STATE_DIR,"port-collision-once");',
+      'if(!fs.existsSync(collision)){fs.writeFileSync(collision,"1");console.error("Error: listen EADDRINUSE: address already in use 127.0.0.1:"+listen);process.exit(1);}',
+    ] : []),
     'http.createServer((req,res)=>{',
     ' const r=http.request({...target,path:req.url,method:req.method,headers:req.headers},(p)=>{',
     '  res.writeHead(p.statusCode,p.headers);p.pipe(res);',
@@ -210,7 +214,7 @@ describe('T-ML71 E2E flow', () => {
       }, 1000); // beyond the 700ms normal silence budget
     });
     try {
-      const { events, added } = await runChat(port);
+      const { events, added } = await runChat(port, { forcePortCollision: true });
       assert.equal(events.some((e) => e.type === 'error'), false);
       assert.equal(added[0].content, 'late answer');
     } finally { srv.close(); }
