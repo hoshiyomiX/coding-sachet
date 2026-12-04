@@ -12,6 +12,7 @@ import id.codingsachet.mobile.data.conversationTitle
 import id.codingsachet.mobile.data.snapshotSession
 import id.codingsachet.mobile.data.writeSessionFile
 import id.codingsachet.mobile.runtime.DumpFormat
+import id.codingsachet.mobile.runtime.EngineVersions
 import id.codingsachet.mobile.runtime.GitSetup
 import id.codingsachet.mobile.ui.ChatEngine
 import id.codingsachet.mobile.ui.EnStrings
@@ -126,6 +127,19 @@ class CodingSachetUnitTest {
             assertTrue("baseUrl ${p.baseUrl} harus https", p.baseUrl.startsWith("https://"))
             assertTrue("docsUrl ${p.docsUrl} harus https", p.docsUrl.startsWith("https://"))
         }
+    }
+
+    @Test
+    fun engineVersionChoicesGateSamplingAndResponsesProvider() {
+        assertEquals(listOf("2.4.2", "1.19.6"), EngineVersions.SUPPORTED)
+        assertTrue(EngineVersions.isSupported(EngineVersions.DEFAULT))
+        assertFalse(EngineVersions.isSupported("9.9.9"))
+        assertTrue(EngineVersions.supportsSampling("2.4.2"))
+        assertFalse(EngineVersions.supportsSampling("1.19.6"))
+        assertEquals("/v1/responses", Providers.XINGCHI.apiEndpoint)
+        assertEquals(null, EngineVersions.compatibilityError("2.4.2", requiresResponses = true))
+        assertTrue(EngineVersions.compatibilityError("1.19.6", requiresResponses = true).orEmpty().contains("2.4.2"))
+        assertEquals(null, EngineVersions.compatibilityError("1.19.6", requiresResponses = false))
     }
 
     @Test

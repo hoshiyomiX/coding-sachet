@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import id.codingsachet.mobile.api.Provider
 import id.codingsachet.mobile.api.Providers
+import id.codingsachet.mobile.runtime.EngineVersions
 
 /** Small preference store. The API keys live in app-private storage only. */
 class Prefs(ctx: Context) {
@@ -95,6 +96,15 @@ class Prefs(ctx: Context) {
     var runtimeReady: Boolean
         get() = sp.getBoolean("runtimeReady", false)
         set(v) = sp.edit().putBoolean("runtimeReady", v).apply()
+
+    /** OpenCode engine explicitly selected in Settings. */
+    var engineVersion: String
+        get() = sp.getString("engineVersion", EngineVersions.DEFAULT)
+            ?.takeIf { EngineVersions.isSupported(it) } ?: EngineVersions.DEFAULT
+        set(v) {
+            require(EngineVersions.isSupported(v)) { "Versi OpenCode tidak didukung: $v" }
+            sp.edit().putString("engineVersion", v).apply()
+        }
 
     /** Compatibility mode for devices where proot traps crash with seccomp issues. */
     var noSeccomp: Boolean

@@ -37,7 +37,7 @@ sealed class RuntimeState {
     data class InstallFailed(val message: String) : RuntimeState()
     data object Stopped : RuntimeState()
     data object Starting : RuntimeState()
-    data class Running(val version: String) : RuntimeState()
+    data class Running(val version: String, val engineVersion: String?) : RuntimeState()
     data class Crashed(val message: String) : RuntimeState()
 }
 
@@ -66,10 +66,10 @@ class RuntimeController(
         // dalam tree (assets/opencode/<target>/<versi>/opencode). Pengguna
         // bisa mengganti biner custom langsung dari direktori itu (taruh
         // file `opencode` menggantikan yang ada — chmod +x dilakukan app).
-        // Pemilihan engine: env SACHET_OC_VERSION (default OC_VERSION_DEFAULT).
-        // Deteksi versi NYATA via `--version` (detectOcVersion).
-        val OC_VERSIONS = listOf("2.4.2", "1.19.6")
-        val OC_VERSION_DEFAULT = "2.4.2"
+        // Deteksi versi NYATA via `--version` (detectOcVersion); pilihan datang
+        // dari Prefs.engineVersion dan diteruskan ke server melalui env.
+        val OC_VERSIONS = EngineVersions.SUPPORTED
+        val OC_VERSION_DEFAULT = EngineVersions.DEFAULT
         val OC_VERSION = OC_VERSION_DEFAULT
         val OC_GUEST_DIR = "/opt/sachet/opencode"
         val OC_GUEST_BIN = "/opt/sachet/opencode/bin/opencode"
@@ -257,15 +257,8 @@ class RuntimeController(
         }
     }
 
-    /** Versi engine yang dipilih untuk sesi ini (env SACHET_OC_VERSION,
-     *  default 2.4.2). KEDUA engine (2.4.2 & 1.19.6) adalah entitas setara —
-     *  dipilih eksplisit, bukan fallback otomatis. */
-    private fun ocVersion(): String {
-        val v = System.getenv("SACHET_OC_VERSION")?.trim()
-        if (v.isNullOrEmpty()) return OC_VERSION_DEFAULT
-        check(OC_VERSIONS.contains(v)) { "Versi OpenCode tidak didukung: $v" }
-        return v
-    }
+    /** The Settings preference is authoritative; there is no silent fallback. */
+    private fun ocVersion(): String = prefs.engineVersion
 
     /** Target opencode untuk ABI build ini, atau null bila tidak tersedia
      *  (opencode resmi hanya linux-arm64 / linux-x64; armhf tidak ada). */
@@ -555,7 +548,7 @@ class RuntimeController(
                     if (version == null) delay(300)
                 }
                 if (version != null) {
-                    state.value = RuntimeState.Running(version)
+                    state.value = RuntimeState.Running(version, api.engineVersion)
                     failures = 0
                     pushSystemDns()
                     // Cache the server's resolved workdir (T-ML28): the chat

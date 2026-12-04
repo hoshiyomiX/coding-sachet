@@ -33,6 +33,8 @@ class AgentApi(private val port: () -> Int) {
     val json = Json { ignoreUnknownKeys = true }
     @Volatile var engineError: String? = null
         private set
+    @Volatile var engineVersion: String? = null
+        private set
 
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
@@ -88,6 +90,7 @@ class AgentApi(private val port: () -> Int) {
     /** Returns the server version string, or null when it does not answer. */
     suspend fun health(): String? = withContext(Dispatchers.IO) {
         engineError = null
+        engineVersion = null
         try {
             client.newCall(Request.Builder().url(baseUrl() + "/health").build()).execute().use { r ->
                 if (!r.isSuccessful) {
@@ -95,6 +98,7 @@ class AgentApi(private val port: () -> Int) {
                     return@withContext null
                 }
                 val o = json.parseToJsonElement(r.body.string()).jsonObject
+                engineVersion = o["engineVersion"]?.jsonPrimitive?.contentOrNull
                 engineError = if (o["chatReady"]?.jsonPrimitive?.content == "true") null
                     else o["engineError"]?.jsonPrimitive?.content ?: "Engine chat OpenCode belum siap"
                 check(o["chatReady"]?.jsonPrimitive?.content == "true") {

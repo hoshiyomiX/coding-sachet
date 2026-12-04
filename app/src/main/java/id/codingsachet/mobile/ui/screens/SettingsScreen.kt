@@ -60,6 +60,7 @@ import id.codingsachet.mobile.Graph
 import id.codingsachet.mobile.api.ModelStatus
 import id.codingsachet.mobile.api.Provider
 import id.codingsachet.mobile.api.Providers
+import id.codingsachet.mobile.runtime.EngineVersions
 import id.codingsachet.mobile.runtime.LogcatDump
 import id.codingsachet.mobile.runtime.RuntimeState
 import id.codingsachet.mobile.ui.LocalStrings
@@ -95,6 +96,7 @@ fun SettingsScreen(onBack: () -> Unit, onLangChange: (String) -> Unit) {
     var keepAwake by remember { mutableStateOf(Graph.prefs.keepAwake) }
     var noSeccomp by remember { mutableStateOf(Graph.prefs.noSeccomp) }
     var rootAccess by remember { mutableStateOf(Graph.prefs.rootAccess) }
+    var engineVersion by remember { mutableStateOf(Graph.prefs.engineVersion) }
     var showReset by remember { mutableStateOf(false) }
     var installingTools by remember { mutableStateOf(false) }
     val toolLog = remember { mutableStateListOf<String>() }
@@ -217,7 +219,7 @@ fun SettingsScreen(onBack: () -> Unit, onLangChange: (String) -> Unit) {
             }
 
             // ---- json config (request body options) ----
-            JsonConfigSection()
+            JsonConfigSection(engineVersion)
 
             // ---- server ----
             SectionTitle(s.serverSection)
@@ -253,9 +255,50 @@ fun SettingsScreen(onBack: () -> Unit, onLangChange: (String) -> Unit) {
                     Graph.prefs.noSeccomp = it
                 },
             )
-            // T-ML45: engine agent tunggal — OpenCode (oc). Env
-            // SACHET_ENGINE konstan "oc"; tidak ada pemilihan engine.
+            // Chat engine is OpenCode; this selects its bundled version.
             Text(s.engineOc, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                EngineVersions.SUPPORTED.forEach { version ->
+                    FilterChip(
+                        selected = engineVersion == version,
+                        onClick = {
+                            if (engineVersion != version) {
+                                Graph.prefs.engineVersion = version
+                                engineVersion = version
+                                if (!EngineVersions.supportsSampling(version)) {
+                                    Graph.prefs.requestOptions = ""
+                                    Graph.prefs.schemeId = id.codingsachet.mobile.ui.RequestOptions.presetId("", Graph.prefs.schemePrompt)
+                                }
+                                if (runtimeState is RuntimeState.Running || runtimeState is RuntimeState.Starting || runtimeState is RuntimeState.Crashed) {
+                                    Graph.runtime.restartServer()
+                                }
+                            }
+                        },
+                        label = { Text("OpenCode $version") },
+                    )
+                }
+            }
+            Text(
+                if (runtimeState is RuntimeState.Running) {
+                    val active = (runtimeState as RuntimeState.Running).engineVersion ?: "?"
+                    if (Graph.prefs.lang == "en") "Selected: $engineVersion · Active: $active" else "Dipilih: $engineVersion · Aktif: $active"
+                } else if (Graph.prefs.lang == "en") "Selected engine: $engineVersion (applies when the server starts)"
+                else "Engine dipilih: $engineVersion (berlaku saat server dimulai)",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            val engineCompatibilityError = EngineVersions.compatibilityError(
+                engineVersion,
+                provider.apiEndpoint == "/v1/responses",
+            )
+            if (engineCompatibilityError != null) {
+                Text(
+                    if (Graph.prefs.lang == "en") "XingChi requires OpenCode 2.4.2 (Responses API). Switch engines before chatting."
+                    else engineCompatibilityError,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
             Text(s.engineOcHint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             // Only offered when a su binary is present — toggling it on a
             // non-rooted phone would be a dead switch.
@@ -412,9 +455,18 @@ private fun SectionTitle(t: String) {
 
 /** Supported model options, task presets and independent Plan/Build models. */
 @Composable
-private fun JsonConfigSection() {
+private fun JsonConfigSection(engineVersion: String) {
     val s = LocalStrings.current
     val json = remember { Json { ignoreUnknownKeys = true } }
+    val samplingSupported = EngineVersions.supportsSampling(engineVersion)
+    val storedOptions = Graph.prefs.requestOptions.takeIf { samplingSupported }.orEmpty()
+
+    LaunchedEffect(engineVersion) {
+        if (!samplingSupported && Graph.prefs.requestOptions.isNotBlank()) {
+            Graph.prefs.requestOptions = ""
+            Graph.prefs.schemeId = id.codingsachet.mobile.ui.RequestOptions.presetId("", Graph.prefs.schemePrompt)
+        }
+    }
 
     fun storedField(pref: String, name: String): String {
         val raw = pref
@@ -428,10 +480,10 @@ private fun JsonConfigSection() {
         }
     }
 
-    var optTemp by remember { mutableStateOf(storedField(Graph.prefs.requestOptions, "temperature")) }
-    var optTopP by remember { mutableStateOf(storedField(Graph.prefs.requestOptions, "top_p")) }
-    var optMaxTok by remember { mutableStateOf(storedField(Graph.prefs.requestOptions, "max_tokens")) }
-    var storedRaw by remember { mutableStateOf(Graph.prefs.requestOptions) }
+    var optTemp by remember(engineVersion) { mutableStateOf(storedField(storedOptions, "temperature")) }
+    var optTopP by remember(engineVersion) { mutableStateOf(storedField(storedOptions, "top_p")) }
+    var optMaxTok by remember(engineVersion) { mutableStateOf(storedField(storedOptions, "max_tokens")) }
+    var storedRaw by remember(engineVersion) { mutableStateOf(storedOptions) }
     var storedPrompt by remember { mutableStateOf(Graph.prefs.schemePrompt) }
     val legacyError = runCatching { id.codingsachet.mobile.ui.RequestOptions.parse(storedRaw) }.exceptionOrNull()?.message
     // Engine aktif: oc satu-satunya (Pi & legacy dihapus). Seksi dual-model
@@ -517,6 +569,14 @@ private fun JsonConfigSection() {
 
     SectionTitle(s.jsonConfigSection)
     Text(s.jsonConfigHint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    if (!samplingSupported) {
+        Text(
+            if (Graph.prefs.lang == "en") "OpenCode $engineVersion uses native model defaults; sampling overrides are disabled and cleared."
+            else "OpenCode $engineVersion memakai bawaan model; opsi sampling dinonaktifkan dan dikosongkan.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
 
     Text(s.schemeSection, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
     Row(
@@ -543,13 +603,13 @@ private fun JsonConfigSection() {
     val numKeyboard = KeyboardOptions(keyboardType = KeyboardType.Number)
     OutlinedTextField(value = optTemp, onValueChange = { optTemp = it; savedNote = null },
         label = { Text(s.optTemperature) }, singleLine = true, isError = validateStructured() == s.optTemperature,
-        keyboardOptions = numKeyboard, modifier = Modifier.fillMaxWidth())
+        enabled = samplingSupported, keyboardOptions = numKeyboard, modifier = Modifier.fillMaxWidth())
     OutlinedTextField(value = optTopP, onValueChange = { optTopP = it; savedNote = null },
         label = { Text(s.optTopP) }, singleLine = true,
-        keyboardOptions = numKeyboard, modifier = Modifier.fillMaxWidth())
+        enabled = samplingSupported, keyboardOptions = numKeyboard, modifier = Modifier.fillMaxWidth())
     OutlinedTextField(value = optMaxTok, onValueChange = { optMaxTok = it; savedNote = null },
         label = { Text(s.optMaxTokens) }, singleLine = true,
-        keyboardOptions = numKeyboard, modifier = Modifier.fillMaxWidth())
+        enabled = samplingSupported, keyboardOptions = numKeyboard, modifier = Modifier.fillMaxWidth())
 
     // T-ML70 (owner order: "kolom opsi model selectable orchestrator &
     // executor di settings"): selector dual-model engine oc — pilihan
@@ -631,7 +691,7 @@ private fun JsonConfigSection() {
                     savedNote = s.jsonSaved
                 }
             },
-            enabled = error == null,
+            enabled = error == null && samplingSupported,
         ) { Text(s.save) }
         TextButton(onClick = {
             optTemp = ""; optTopP = ""; optMaxTok = ""
