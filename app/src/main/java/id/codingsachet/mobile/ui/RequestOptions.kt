@@ -30,10 +30,12 @@ object RequestOptions {
         }
     }
 
-    fun build(raw: String, provider: String, modelProvider: String, plan: String, build: String): JsonObject =
+    fun build(raw: String, provider: String, modelProvider: String, plan: String, build: String,
+        reasoning: JsonObject = buildJsonObject { }): JsonObject =
         buildJsonObject {
             parse(raw).forEach { (k, v) -> put(k, v) }
             OcOptions.build(provider, modelProvider, plan, build)?.forEach { (k, v) -> put(k, v) }
+            reasoning.forEach { (k, v) -> put(k, v) }
         }
 
     fun matches(scheme: Scheme, raw: String, prompt: String): Boolean = runCatching {

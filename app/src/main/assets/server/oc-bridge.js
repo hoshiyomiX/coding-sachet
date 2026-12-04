@@ -263,9 +263,13 @@ function writeState(dir, st) {
 function writeOpencodeConfig(dir, { provider, model, apiKey, executor, options }) {
   const models = { [model]: { name: model } };
   if (executor && executor !== model) models[executor] = { name: executor };
-  const settings = sanitizeModelSettings(options);
-  if (Object.keys(settings).length) {
-    for (const id of Object.keys(models)) models[id] = { ...models[id], options: settings };
+  const { modelReasoning = {}, ...settings } = sanitizeModelSettings(options);
+  for (const id of Object.keys(modelReasoning)) {
+    if (!Object.hasOwn(models, id)) throw new Error(`Reasoning bukan untuk model aktif: ${id}`);
+  }
+  for (const id of Object.keys(models)) {
+    const combined = { ...settings, ...require('./reasoning').settings(modelReasoning[id]) };
+    if (Object.keys(combined).length) models[id] = { ...models[id], options: combined };
   }
   const spec = {
     $schema: 'https://opencode.ai/config.json',
@@ -301,6 +305,11 @@ function sanitizeModelSettings(options) {
   const out = {};
   const ranges = { temperature: [0, 2], top_p: [0, 1], max_tokens: [1, Number.MAX_SAFE_INTEGER] };
   for (const [key, value] of Object.entries(options)) {
+    if (key === 'modelReasoning') {
+      const reasoning = require('./reasoning').sanitize(value);
+      if (Object.keys(reasoning).length) out.modelReasoning = reasoning;
+      continue;
+    }
     if (!Object.hasOwn(ranges, key)) throw new Error(`Opsi tidak didukung: ${key}`);
     const [min, max] = ranges[key];
     if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max ||
@@ -315,6 +324,7 @@ function sanitizeModelSettings(options) {
 function validateEngineModelSettings(version, options) {
   const settings = sanitizeModelSettings(options);
   if (version === '1.19.6' && Object.keys(settings).length) {
+    if (settings.modelReasoning) throw new Error('OpenCode 1.19.6: reasoning overrides belum didukung; pilih Default provider atau engine 2.4.2');
     throw new Error('OpenCode 1.19.6: opsi temperature, top_p, max_tokens belum didukung melalui konfigurasi model; kosongkan opsi sampling di Pengaturan atau pilih engine 2.4.2');
   }
   return settings;

@@ -88,8 +88,8 @@ provider lalu menjalankan smoke default.
 
 Preset Coding/Brainstorming/Menulis/Analisis memakai sampling bawaan model.
 Preset non-Coding hanya menambahkan instruksi tugas, tanpa mengatur tool/izin
-atau agent. Editor menawarkan `temperature`, `top_p`, dan `max_tokens`; server
-menolak field lain, tipe non-angka, nilai di luar rentang dan batas token pecahan
+atau agent. Editor sampling menawarkan `temperature`, `top_p`, dan `max_tokens`; server
+menolak field sampling lain, tipe non-angka, nilai di luar rentang dan batas token pecahan
 sebelum membuka SSE. Builder Kotlin yang sama dipakai preview dan request chat.
 Perubahan draf ditandai; konfigurasi tersimpan dan model Plan/Build ditampilkan.
 Reset konfigurasi tidak mengubah model. Reset model terpisah memakai model chat.
@@ -110,6 +110,34 @@ atau model yang sama dengan Plan. Pilihan agent disimpan bersama sesi aplikasi.
 Kedua pilihan menggunakan agent bawaan engine tanpa mengganti prompt atau izin.
 Engine yang tidak menyediakan pemilihan agent tetap dapat menjalankan Build
 dengan satu model. Permintaan Plan atau dua model ditolak dengan pesan yang jelas.
+
+## Kontrol reasoning per model
+
+Chat dan Settings memakai editor reasoning yang sama. Pilihan disimpan menurut
+provider, endpoint, model, dan versi engine; Plan/Build dengan model berbeda
+memiliki pilihan independen. Model yang sama berbagi pilihan. Bawaan provider
+mengirim tanpa override. Preview Settings dan request chat memakai builder yang
+sama; perubahan reasoning menyegarkan konfigurasi serve sebelum turn berikutnya.
+
+Kontrol hanya muncul bila katalog gateway menyatakan kemampuan secara eksplisit:
+`capabilities.reasoning.effort` atau `parameters.reasoning_effort.enum`,
+`parameters.thinking_level.enum`, `parameters.enable_thinking.type=boolean`, serta
+batas `minimum`/`maximum` integer pada `parameters.thinking_budget`. Nama model
+dan flag `reasoning: true` tidak cukup untuk menentukan level yang diterima.
+Tanpa metadata tersebut, editor menjelaskan bahwa bawaan provider berlaku.
+
+`/api/models` mempertahankan daftar string `models` dan menambahkan metadata
+`reasoning`, termasuk respons cache. `/api/chat` memvalidasi `modelReasoning`
+terhadap katalog dan model Plan/Build aktif sebelum SSE. Level tidak dikenal,
+budget di luar batas, opsi untuk model lain, dan konflik thinking nonaktif dengan
+level/budget ditolak. Opsi tidak dibuang diam-diam.
+
+Pada 2.4.2, effort dipetakan ke `reasoningEffort` model OpenCode; kontrol thinking
+dipetakan ke field body API yang dinyatakan gateway. Engine 1.19.6 memakai bawaan
+provider dan menolak override reasoning. Smoke CI memeriksa effort pada request
+Chat Completions dan Responses, field thinking pada Chat Completions, serta
+penolakan override pada 1.19.6 sebelum request provider. Assertion baru ini masih
+memerlukan eksekusi CI dengan binary asli; validasi lokal memakai mock saja.
 
 Konfigurasi yang dihasilkan aplikasi hanya mengatur provider dan opsi model.
 Tidak ada agent `sachet-*`, prompt workflow default, izin global `allow`,

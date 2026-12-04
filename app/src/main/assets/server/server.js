@@ -25,6 +25,7 @@ const { runOcChat, ocBundleAvailable, engineHealth, parseDualConfig: parseOcDual
 const { safePath, listDir, readFile, writeFile } = require('./tools');
 const { fetchWithRetry, fetchRetryTimeout, netErrorDetail } = require('./net');
 const log = require('./log');
+const reasoning = require('./reasoning');
 
 // Fire-and-forget gateway warm-up after a resolver rewrite is only wanted
 // in production; the test suite sets SACHET_NO_WARMUP=1 to stay hermetic.
@@ -87,7 +88,7 @@ function gatewayProviderId(req) {
  * through the tunnel can be slow once, then runs fast). Worst case
  * 15 s + 0.5 s + 15 s stays under the app-side 35 s read timeout, so the
  * app always receives our error JSON instead of its own "timeout". */
-async function fetchModels(apiKey, provider, retryOpts) {
+async function fetchModels(apiKey, provider, retryOpts, metadata) {
   const res = await fetchRetryTimeout(
     provider.baseUrl + '/models',
     { headers: { Authorization: `Bearer ${apiKey}` } },
@@ -102,6 +103,9 @@ async function fetchModels(apiKey, provider, retryOpts) {
   }
   let j;
   try { j = JSON.parse(text); } catch { throw new Error('Balasan /models bukan JSON'); }
+  if (metadata && Array.isArray(j.data)) {
+    for (const model of j.data) if (typeof model?.id === 'string') metadata[model.id] = reasoning.capabilities(model);
+  }
   const ids = Array.isArray(j.data)
     ? j.data
         .filter((m) => m && typeof m.id === 'string')
@@ -379,14 +383,15 @@ async function route(req, res) {
     const hit = modelsCache.get(cacheKey);
     if (hit && Date.now() - hit.at < MODELS_CACHE_TTL) {
       log.dbg('srv', `daftar model ${providerId} dari cache: ${hit.ids.length} model`);
-      return sendJson(res, 200, { models: hit.ids, cached: true });
+      return sendJson(res, 200, { models: hit.ids, reasoning: hit.reasoning || {}, cached: true });
     }
     const t0 = Date.now();
     try {
-      const ids = await fetchModels(key, provider);
-      modelsCache.set(cacheKey, { at: Date.now(), ids });
+      const metadata = Object.create(null);
+      const ids = await fetchModels(key, provider, undefined, metadata);
+      modelsCache.set(cacheKey, { at: Date.now(), ids, reasoning: metadata });
       log.inf('srv', `daftar model ${providerId} OK: ${ids.length} model ${Date.now() - t0}ms`);
-      return sendJson(res, 200, { models: ids });
+      return sendJson(res, 200, { models: ids, reasoning: metadata });
     } catch (e) {
       log.err('srv', `daftar model ${providerId} gagal ${Date.now() - t0}ms:`, e.message);
       return sendJson(res, 502, { error: e.message });
@@ -420,6 +425,21 @@ async function route(req, res) {
       : body.options;
     try { sanitizeModelSettings(structuredOptions); }
     catch (e) { return sendJson(res, 400, { error: e.message }); }
+    if (structuredOptions?.modelReasoning && Object.keys(structuredOptions.modelReasoning).length) {
+      try {
+        if (process.env.SACHET_OC_VERSION === '1.19.6') throw new Error('OpenCode 1.19.6: reasoning overrides belum didukung; pilih Default provider');
+        const cacheKey = `${providerId}|${provider.baseUrl}|${key}`;
+        let catalog = modelsCache.get(cacheKey);
+        if (!catalog || Date.now() - catalog.at >= MODELS_CACHE_TTL) {
+          const metadata = Object.create(null);
+          const ids = await fetchModels(key, provider, undefined, metadata);
+          catalog = { at: Date.now(), ids, reasoning: metadata };
+          modelsCache.set(cacheKey, catalog);
+        }
+        reasoning.validate(structuredOptions.modelReasoning, catalog.reasoning || {},
+          [(ocDual && ocDual.orchestrator) || body.model, (ocDual && ocDual.executor) || (ocDual && ocDual.orchestrator) || body.model]);
+      } catch (e) { return sendJson(res, 400, { error: e.message }); }
+    }
     const ocReady = ocBundleAvailable();
     if (ocDual && !ocReady) {
       log.wrn('srv', `kunci "oc" aktif tapi biner opencode tidak ditemukan — dual-model tidak berjalan, run model tunggal`);

@@ -175,6 +175,24 @@ class Prefs(ctx: Context) {
         get() = sp.getString("requestOptions", "") ?: ""
         set(v) = sp.edit().putString("requestOptions", v).apply()
 
+    /** Scoped by engine, endpoint and model; changing roles never copies overrides. */
+    fun reasoningFor(model: String): kotlinx.serialization.json.JsonObject {
+        val raw = sp.getString(reasoningKey(model), "{}") ?: "{}"
+        return kotlinx.serialization.json.Json.parseToJsonElement(raw) as? kotlinx.serialization.json.JsonObject
+            ?: error("Invalid saved reasoning for $model")
+    }
+
+    fun setReasoningFor(model: String, options: kotlinx.serialization.json.JsonObject) {
+        sp.edit().putString(reasoningKey(model), options.toString()).apply()
+    }
+
+    private fun reasoningKey(model: String): String = "reasoning." +
+        listOf(engineVersion, provider, active.baseUrl, model).joinToString("") { "${it.length}:$it" }
+
+    fun reasoningOptions(plan: String, build: String): kotlinx.serialization.json.JsonObject =
+        id.codingsachet.mobile.ui.ModelReasoning.build(engineVersion,
+            listOf(plan, build).distinct().associateWith { reasoningFor(it) })
+
     // T-ML70 (owner order: default dual-model aktif + selector di Settings,
     // kolom "JSON tambahan" dipensiunkan). Konfigurasi dual-model engine oc
     // kini field first-class — ChatEngine membangun kunci "oc" dari sini;

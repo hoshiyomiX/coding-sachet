@@ -76,6 +76,33 @@ test('HTTP chat route: engine oc-only — tanpa biner → error JELAS, tanpa fal
   assert.strictEqual(gw.requests.length, 0, 'tidak ada panggilan gateway chat (fallback sudah dihapus)');
 });
 
+test('HTTP models retain reasoning metadata and chat rejects unsupported model controls', async (t) => {
+  const http = require('node:http');
+  const gateway = http.createServer((req, res) => {
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ data: [{ id: 'reasoner', capabilities: { reasoning: { effort: ['low', 'high'] } } }] }));
+  });
+  await new Promise((resolve) => gateway.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => gateway.close(resolve)));
+  useGateways({ apinex: { port: gateway.address().port } });
+  const srv = require('../server').start();
+  t.after(() => new Promise((resolve) => srv.close(resolve)));
+  await new Promise((resolve) => srv.on('listening', resolve));
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  const headers = { 'x-sachet-key': 'sk-test-123', 'content-type': 'application/json' };
+  for (let i = 0; i < 2; i++) {
+    const catalog = await (await fetch(base + '/api/models', { headers })).json();
+    assert.deepEqual(catalog.models, ['reasoner']);
+    assert.deepEqual(catalog.reasoning.reasoner.effort, ['low', 'high']);
+  }
+  const response = await fetch(base + '/api/chat', { method: 'POST', headers,
+    body: JSON.stringify({ model: 'reasoner', messages: [{ role: 'user', content: 'hi' }],
+      options: { modelReasoning: { reasoner: { effort: 'max' } } } }),
+  });
+  assert.equal(response.status, 400);
+  assert.match((await response.json()).error, /Default provider/);
+});
+
 test('HTTP chat rejects invalid model options before opening SSE', async (t) => {
   const { start } = require('../server');
   const srv = start();

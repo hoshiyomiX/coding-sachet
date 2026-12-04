@@ -497,6 +497,16 @@ private fun JsonConfigSection(engineVersion: String) {
     var ocProvider by remember { mutableStateOf(Graph.prefs.ocProvider) }
     var ocSheet by remember { mutableStateOf<String?>(null) } // "orch" | "exec" saat sheet terbuka (engine oc)
     var savedNote by remember { mutableStateOf<String?>(null) }
+    var reasoningRevision by remember { mutableStateOf(0) }
+
+    fun reasoningOptions(): JsonObject {
+        // Reading the revision makes an immediately saved selection refresh the preview.
+        reasoningRevision
+        val dual = OcOptions.build(Graph.prefs.active.id, ocProvider, ocOrch, ocExec)?.get("oc")?.jsonObject
+        val plan = dual?.get("orchestrator")?.jsonPrimitive?.content ?: Graph.prefs.model
+        val build = dual?.get("executor")?.jsonPrimitive?.content ?: plan
+        return Graph.prefs.reasoningOptions(plan, build)
+    }
 
     /** Validate the structured fields; null + the first offending label. */
     fun validateStructured(): String? {
@@ -528,7 +538,7 @@ private fun JsonConfigSection(engineVersion: String) {
     fun buildMerged(): Pair<JsonObject?, String?> {
         validateStructured()?.let { return null to it }
         return runCatching {
-            id.codingsachet.mobile.ui.RequestOptions.build(buildStructured().toString(), Graph.prefs.active.id, ocProvider, ocOrch, ocExec)
+            id.codingsachet.mobile.ui.RequestOptions.build(buildStructured().toString(), Graph.prefs.active.id, ocProvider, ocOrch, ocExec, reasoningOptions())
         }.fold({ it to null }, { null to it.message })
     }
 
@@ -633,6 +643,15 @@ private fun JsonConfigSection(engineVersion: String) {
         selected = ocExec.isNotBlank(),
         onClick = { ocSheet = "exec" },
     )
+    val reasoningDual = OcOptions.build(Graph.prefs.active.id, ocProvider, ocOrch, ocExec)?.get("oc")?.jsonObject
+    val reasoningPlan = reasoningDual?.get("orchestrator")?.jsonPrimitive?.content ?: Graph.prefs.model
+    val reasoningBuild = reasoningDual?.get("executor")?.jsonPrimitive?.content ?: reasoningPlan
+    Text("Plan · $reasoningPlan", style = MaterialTheme.typography.labelMedium)
+    id.codingsachet.mobile.ui.components.ReasoningControls(reasoningPlan, onChanged = { reasoningRevision++ })
+    if (reasoningBuild != reasoningPlan) {
+        Text("Build · $reasoningBuild", style = MaterialTheme.typography.labelMedium)
+        id.codingsachet.mobile.ui.components.ReasoningControls(reasoningBuild, onChanged = { reasoningRevision++ })
+    }
     ocSheet?.let { which ->
         OcModelSheet(
             isExecutor = which == "exec",
@@ -665,7 +684,8 @@ private fun JsonConfigSection(engineVersion: String) {
     if (storedPrompt.isNotBlank()) Text(storedPrompt, style = MaterialTheme.typography.bodySmall)
     if (unsaved && legacyError == null) {
         Text(if (Graph.prefs.lang == "en") "Saved request options" else "Opsi request tersimpan")
-        Text(id.codingsachet.mobile.ui.RequestOptions.build(storedRaw, Graph.prefs.active.id, ocProvider, ocOrch, ocExec).toString(), fontFamily = FontFamily.Monospace)
+        Text(runCatching { id.codingsachet.mobile.ui.RequestOptions.build(storedRaw, Graph.prefs.active.id, ocProvider, ocOrch, ocExec, reasoningOptions()).toString() }
+            .getOrElse { it.message.orEmpty() }, fontFamily = FontFamily.Monospace)
     }
     Surface(shape = RoundedCornerShape(8.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
         Text(

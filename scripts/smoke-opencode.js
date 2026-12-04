@@ -32,6 +32,14 @@ const { config } = require('../app/src/main/assets/server/config');
     if (health.version === '1.19.6') {
       await assert.rejects(runOcChat({
         providerId: 'custom', providerBaseUrl: `http://127.0.0.1:${gateway.port}/v1`,
+        apiKey: 'sk-test-123', model: 'test-mini', conversationId: 'unsupported-reasoning',
+        options: { modelReasoning: { 'test-mini': { effort: 'high' } } },
+        messages: [{ role: 'user', content: 'Reasoning rejection probe' }],
+        workdir: process.env.SACHET_WORKDIR, signal: controller.signal, emit: () => {},
+      }), /1\.19\.6: reasoning overrides/);
+      assert.equal(gateway.requests.length, 0);
+      await assert.rejects(runOcChat({
+        providerId: 'custom', providerBaseUrl: `http://127.0.0.1:${gateway.port}/v1`,
         apiKey: 'sk-test-123', model: 'test-mini', conversationId: 'unsupported-sampling',
         options: sampling, messages: [{ role: 'user', content: 'Sampling rejection probe' }],
         workdir: process.env.SACHET_WORKDIR, signal: controller.signal, emit: () => {},
@@ -47,7 +55,11 @@ const { config } = require('../app/src/main/assets/server/config');
     const added = await runOcChat({
       providerId: 'custom', providerBaseUrl: `http://127.0.0.1:${gateway.port}/v1`,
       apiKey: 'sk-test-123', model: 'test-mini', conversationId: 'smoke',
-      options: health.version === '1.19.6' ? {} : sampling,
+      options: health.version === '1.19.6' ? {} : {
+        ...sampling, modelReasoning: { 'test-mini': {
+          effort: 'high', thinking: true, thinkingLevel: 'deep', thinkingBudget: 2048,
+        } },
+      },
       messages: [{ role: 'user', content: 'Run printf SACHET_TOOL_OK with bash and report the result.' }],
       workdir: process.env.SACHET_WORKDIR, signal: controller.signal, emit: (e) => events.push(e),
     });
@@ -57,6 +69,10 @@ const { config } = require('../app/src/main/assets/server/config');
         assert.equal(request.temperature, 0.7, 'temperature must reach the provider');
         assert.equal(request.top_p, 0.85, 'top_p must reach the provider');
         assert.equal(request.max_tokens, 2048, 'max_tokens must reach the provider');
+        assert.equal(request.reasoning_effort, 'high', 'reasoning effort must reach Chat Completions');
+        assert.equal(request.enable_thinking, true, 'thinking toggle must reach the declared API body field');
+        assert.equal(request.thinking_level, 'deep', 'thinking level must reach the declared API body field');
+        assert.equal(request.thinking_budget, 2048, 'thinking budget must reach the declared API body field');
       }
     }
     assert.ok(gateway.requests[1].messages.some((m) => m.role === 'tool' &&
@@ -75,11 +91,14 @@ const { config } = require('../app/src/main/assets/server/config');
         const responseAdded = await runOcChat({
           providerId: 'xingchi', apiKey: 'sk-test-123', model: 'test-mini',
           conversationId: 'responses-smoke',
+          options: { modelReasoning: { 'test-mini': { effort: 'low' } } },
           messages: [{ role: 'user', content: 'Run the smoke-test command using bash and report its result.' }],
           workdir: process.env.SACHET_WORKDIR, signal: controller.signal, emit: () => {},
         });
         assert.equal(responsesGateway.responsesAttempts, 2, 'Responses transport must make a tool round and a final round');
         assert.deepEqual(responsesGateway.responsePaths, ['/v1/responses', '/v1/responses']);
+        for (const request of responsesGateway.requests) assert.equal(request.reasoning?.effort, 'low',
+          'reasoning effort must reach Responses');
         const followUpInput = responsesGateway.requests[1]?.input;
         const functionOutputs = Array.isArray(followUpInput)
           ? followUpInput.filter((item) => item?.type === 'function_call_output')

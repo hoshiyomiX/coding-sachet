@@ -243,7 +243,7 @@ class ChatEngine(val session: Session) {
     private fun captureTurn(model: String, agent: String = "build"): Boolean {
         return try {
             turnConfig = TurnConfig(Graph.prefs.active, Graph.prefs.apiKey,
-                promptFor(), requestOptions(), sessionWorkdir(), model, agent)
+                promptFor(), requestOptions(model), sessionWorkdir(), model, agent)
             true
         } catch (e: Exception) {
             turnConfig = null
@@ -327,13 +327,18 @@ class ChatEngine(val session: Session) {
     /** Konfigurasi JSON (Settings): structured options + seksi "oc" dual-model
      *  (engine OpenCode). Satu sumber kebenaran bersama preview Settings.
      *  Invalid saved options block the turn with an actionable error. */
-    private fun requestOptions(): JsonObject? {
+    private fun requestOptions(model: String): JsonObject? {
+        val dual = OcOptions.build(Graph.prefs.active.id, Graph.prefs.ocProvider,
+            Graph.prefs.ocOrchestrator, Graph.prefs.ocExecutor)?.get("oc")?.jsonObject
+        val plan = dual?.get("orchestrator")?.jsonPrimitive?.content ?: model
+        val build = dual?.get("executor")?.jsonPrimitive?.content ?: plan
         return RequestOptions.build(
             Graph.prefs.requestOptions,
             Graph.prefs.active.id,
             Graph.prefs.ocProvider,
             Graph.prefs.ocOrchestrator,
             Graph.prefs.ocExecutor,
+            Graph.prefs.reasoningOptions(plan, build),
         )
     }
 

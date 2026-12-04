@@ -557,6 +557,12 @@ fun ChatScreen(
                             enabled = !busyNow,
                             label = { Text("Build") },
                         )
+                        id.codingsachet.mobile.ui.components.ReasoningControls(
+                            model = if (selectedAgent == "plan") Graph.prefs.orchestratorEffective
+                                else Graph.prefs.executorEffective.ifBlank { Graph.prefs.orchestratorEffective },
+                            enabled = !busyNow,
+                            modifier = Modifier.weight(1f),
+                        )
                     }
                     // ---------- meter token (T-ML29) ----------
                     // Kiri: pemakaian sesi ini (usage gateway, semua provider).

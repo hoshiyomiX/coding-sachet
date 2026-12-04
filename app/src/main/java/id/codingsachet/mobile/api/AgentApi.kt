@@ -29,6 +29,11 @@ import java.util.concurrent.TimeUnit
  * to the right gateway.
  */
 class AgentApi(private val port: () -> Int) {
+    private val reasoningCatalog = java.util.concurrent.ConcurrentHashMap<String, Map<String, id.codingsachet.mobile.ui.ReasoningCapabilities>>()
+
+    fun reasoningCapabilities(provider: Provider, model: String): id.codingsachet.mobile.ui.ReasoningCapabilities =
+        reasoningCatalog[provider.id + "|" + provider.baseUrl]?.get(model)
+            ?: id.codingsachet.mobile.ui.ReasoningCapabilities()
 
     val json = Json { ignoreUnknownKeys = true }
     @Volatile var engineError: String? = null
@@ -157,7 +162,12 @@ class AgentApi(private val port: () -> Int) {
         slowClient.newCall(req).execute().use { r ->
             val body = r.body.string()
             if (!r.isSuccessful) throw IOException(errorOf(body, r.code))
-            return json.parseToJsonElement(body).jsonObject["models"]!!.jsonArray
+            val payload = json.parseToJsonElement(body).jsonObject
+            reasoningCatalog[provider.id + "|" + provider.baseUrl] =
+                (payload["reasoning"] as? JsonObject)?.mapNotNull { (modelId, value) ->
+                    (value as? JsonObject)?.let { modelId to id.codingsachet.mobile.ui.ModelReasoning.capabilities(it) }
+                }?.toMap().orEmpty()
+            return payload["models"]!!.jsonArray
                 .map { it.jsonPrimitive.content }
         }
     }
@@ -173,6 +183,13 @@ class AgentApi(private val port: () -> Int) {
             val body = r.body.string()
             if (!r.isSuccessful) throw IOException(errorOf(body, r.code))
             json.parseToJsonElement(body).jsonObject["data"]!!.jsonArray
+                .also { models ->
+                    reasoningCatalog[provider.id + "|" + provider.baseUrl] = models.mapNotNull { value ->
+                        val item = value as? JsonObject ?: return@mapNotNull null
+                        val modelId = (item["id"] as? JsonPrimitive)?.content ?: return@mapNotNull null
+                        modelId to id.codingsachet.mobile.ui.ModelReasoning.gatewayCapabilities(item)
+                    }.toMap()
+                }
                 // T-ML52: non-chat models (the 100milionseek JEV judge on
                 // /v1/systemone) declare an `endpoint` field — keep the
                 // default chat path only, mirroring the server's filter.
