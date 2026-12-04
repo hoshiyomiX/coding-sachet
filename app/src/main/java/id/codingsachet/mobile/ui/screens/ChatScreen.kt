@@ -256,8 +256,10 @@ fun ChatScreen(
     val msgs = current?.messages ?: emptyList()
 
     // Tool results of the persisted history, keyed by toolCallId.
-    val toolResults = remember(current?.id, msgs.size) {
-        msgs.filter { it.role == "tool" && it.toolCallId != null }.associateBy { it.toolCallId!! }
+    val toolResults = remember(current?.id, current?.revision, msgs.size) {
+        msgs.filter { it.role == "tool" && it.toolCallId != null }.associateBy {
+            id.codingsachet.mobile.ui.toolIdentity(it.toolCallId!!, it.engineMessageId)
+        }
     }
 
     // Tool calls that may STILL be running (T-ML31 P2-7): only the newest
@@ -267,13 +269,15 @@ fun ChatScreen(
     // "berjalan…" forever — including after an app restart.
     val busyNow = live?.busy == true
     val activeCallIds = if (busyNow) {
-        msgs.lastOrNull { it.role == "assistant" }?.toolCalls?.map { it.id }?.toSet() ?: emptySet()
+        msgs.lastOrNull { it.role == "assistant" }?.toolCalls?.map {
+            id.codingsachet.mobile.ui.toolIdentity(it.id, it.engineMessageId)
+        }?.toSet() ?: emptySet()
     } else emptySet()
 
     // T-ML58 #2: history dipangkas jadi entri render — barisan pesan
     // assistant bertool TANPA teks (putaran-putaran murni tool engine Pi)
     // diringkas jadi satu grup; pesan bertext/user tampil apa adanya.
-    val entries = remember(current?.id, msgs.size, busyNow) {
+    val entries = remember(current?.id, current?.revision, msgs.size, busyNow) {
         buildChatEntries(msgs, toolResults, activeCallIds)
     }
 
@@ -1081,14 +1085,17 @@ private fun resultOk(m: Msg): Boolean? {
 /** Kartu UI untuk satu panggilan tool tersimpan (dipakai MessageBubble dan
  *  grup entri history). */
 private fun cardFor(call: ToolCall, toolResults: Map<String, Msg>, activeCallIds: Set<String>): ToolCardUi {
-    val result = toolResults[call.id]
+    val key = id.codingsachet.mobile.ui.toolIdentity(call.id, call.engineMessageId)
+    val result = toolResults[key]
     return ToolCardUi(
-        id = call.id,
+        id = key,
         name = call.name,
         args = prettyArgs(call.args),
         output = result?.content,
         ok = result?.let { resultOk(it) },
-        interrupted = result == null && call.id !in activeCallIds,
+        interrupted = result == null && key !in activeCallIds,
+        metadata = result?.toolMetadata,
+        data = result?.toolData,
     )
 }
 

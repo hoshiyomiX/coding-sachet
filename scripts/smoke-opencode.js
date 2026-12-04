@@ -14,6 +14,19 @@ const { startMockGateway } = require('../app/src/main/assets/server/test/mock-ga
 const { runOcChat, killServe, engineHealth } = require('../app/src/main/assets/server/oc-bridge');
 const { config } = require('../app/src/main/assets/server/config');
 
+function assertToolContract(messages, events, id, marker) {
+  const calls = messages.flatMap((m) => m.toolCalls || []).filter((c) => c.id === id);
+  assert.equal(calls.length, 1, 'one native call must survive replay normalization');
+  assert.equal(calls[0].name, 'bash', 'tool name must survive translation');
+  const results = messages.filter((m) => m.role === 'tool' && m.toolCallId === id);
+  assert.equal(results.length, 1, 'the call must have one saved result');
+  assert.equal(results[0].toolOk, true, 'completion status must be saved with the result');
+  assert.ok(results[0].content.includes(marker), 'tool output must reach saved history');
+  assert.ok(!results[0].content.includes('[object Object]'), 'structured output must remain readable');
+  const completion = events.filter((e) => e.type === 'toolend' && e.id === id).at(-1);
+  assert.equal(completion?.output, results[0].content, 'live and saved output must agree');
+}
+
 (async () => {
   const gateway = await startMockGateway([
     { kind: 'tools', calls: [{ id: 'smoke-tool', name: 'bash', args: { command: 'printf SACHET_TOOL_OK', description: 'Local engine smoke test' } }] },
@@ -79,6 +92,7 @@ const { config } = require('../app/src/main/assets/server/config');
       m.tool_call_id === 'smoke-tool' && JSON.stringify(m.content).includes('SACHET_TOOL_OK')),
     'bash result must return as the matching tool response to the provider');
     assert.ok(added.some((m) => m.role === 'assistant' && m.content.includes('SACHET_REPLY_OK')), 'provider reply must reach app messages');
+    assertToolContract(added, events, 'smoke-tool', 'SACHET_TOOL_OK');
     assert.equal(events.at(-1).type, 'done');
 
     if (health.version === '2.4.2') {
@@ -88,12 +102,13 @@ const { config } = require('../app/src/main/assets/server/config');
       ]);
       try {
         config.providers.xingchi.baseUrl = `http://127.0.0.1:${responsesGateway.port}/v1`;
+        const responseEvents = [];
         const responseAdded = await runOcChat({
           providerId: 'xingchi', apiKey: 'sk-test-123', model: 'test-mini',
           conversationId: 'responses-smoke',
           options: { modelReasoning: { 'test-mini': { effort: 'low' } } },
           messages: [{ role: 'user', content: 'Run the smoke-test command using bash and report its result.' }],
-          workdir: process.env.SACHET_WORKDIR, signal: controller.signal, emit: () => {},
+          workdir: process.env.SACHET_WORKDIR, signal: controller.signal, emit: (event) => responseEvents.push(event),
         });
         assert.equal(responsesGateway.responsesAttempts, 2, 'Responses transport must make a tool round and a final round');
         assert.deepEqual(responsesGateway.responsePaths, ['/v1/responses', '/v1/responses']);
@@ -135,6 +150,7 @@ const { config } = require('../app/src/main/assets/server/config');
           `tool output must be sent back through Responses API; safe payload shape: ${JSON.stringify(safeFollowUp)}`);
         assert.ok(responseAdded.some((m) => m.role === 'assistant' && m.content.includes('SACHET_RESPONSES_REPLY_OK')),
           'Responses API final answer must reach app messages');
+        assertToolContract(responseAdded, responseEvents, 'responses-smoke-tool', 'SACHET_RESPONSES_TOOL_OK');
       } finally { await responsesGateway.close(); }
     }
     console.log(JSON.stringify({ version: health.version, providerRequests: gateway.requests.length,

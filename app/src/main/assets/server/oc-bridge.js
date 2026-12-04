@@ -612,9 +612,83 @@ async function ensureServe({ apiKey, providerId, providerBaseUrl, model, executo
  *    session.error                           — terminal error
  *
  *  Kontrak output: think, text, tool,
- *  toolend, toolresult, message, usage, model, done, error. ChatEngine /
- *  UI TIDAK berubah. Varian OpenCode lain yang masih emits message.part.*
+ *  toolend, toolresult, message, usage, model, done, error. Identitas pesan,
+ *  status dan metadata hasil ikut disimpan. Varian message.part.*
  *  diangani sebagai fallback. */
+// Keep the same bounded representation in live events and saved history.
+const TOOL_OUTPUT_LIMIT = 128 * 1024;
+function toolOutput(value, metadata) {
+  const render = (v) => {
+    if (typeof v === 'string') return v;
+    if (v == null) return '';
+    if (Array.isArray(v)) return v.map(render).join('\n');
+    if (v.type === 'text' && typeof v.text === 'string') return v.text;
+    return JSON.stringify(v, null, 2);
+  };
+  const text = render(value);
+  const truncated = text.length > TOOL_OUTPUT_LIMIT;
+  const data = typeof value === 'object' && value !== null ? JSON.stringify(value) : null;
+  return {
+    content: truncated ? text.slice(0, TOOL_OUTPUT_LIMIT) + '\n… [output truncated / keluaran dipotong]' : text,
+    ...(data && data.length <= TOOL_OUTPUT_LIMIT ? { toolData: value } : {}),
+    toolMetadata: {
+      ...(metadata && typeof metadata === 'object' && !Array.isArray(metadata) ? metadata : {}),
+      ...(truncated ? { truncated: true, originalCharacters: text.length } : {}),
+    },
+  };
+}
+
+function putTool(acc, st, id, name, args) {
+  if (!id) return;
+  const previous = acc.toolCalls.find((tc) => tc.id === id);
+  const call = { id, name: name || previous?.name || acc.toolIndex[id]?.name || 'tool',
+    args: args ?? previous?.args ?? acc.toolIndex[id]?.args ?? {} };
+  if (previous && JSON.stringify(previous) === JSON.stringify(call)) return;
+  if (previous) Object.assign(previous, call); else acc.toolCalls.push(call);
+  st.emit({ type: 'tool', ...call, engineMessageId: acc.engineMessageId });
+}
+
+function emitToolResult(acc, st, id) {
+  const tc = acc.toolCalls.find((call) => call.id === id);
+  const result = acc.results.get(id);
+  if (!acc.messageEmitted || !tc || !result) return;
+  const msg = { role: 'tool', ...result, toolCallId: id, name: tc.name,
+    engineMessageId: acc.engineMessageId };
+  const fingerprint = JSON.stringify(msg);
+  acc.sentResults ||= new Map();
+  if (acc.sentResults.get(id) === fingerprint) return;
+  acc.sentResults.set(id, fingerprint);
+  st.emit({ type: 'toolresult', msg });
+  const existing = st.added.findIndex((m) => m.role === 'tool' && m.toolCallId === id && m.engineMessageId === acc.engineMessageId);
+  if (existing < 0) st.added.push(msg); else st.added[existing] = msg;
+}
+
+function finishTool(acc, st, id, value, ok, metadata) {
+  const result = { ...toolOutput(value, metadata), toolOk: ok };
+  if (JSON.stringify(acc.results.get(id)) === JSON.stringify(result)) return;
+  acc.results.set(id, result);
+  st.emit({ type: 'toolend', id, engineMessageId: acc.engineMessageId, ok, output: result.content,
+    toolData: result.toolData, toolMetadata: result.toolMetadata });
+  emitToolResult(acc, st, id);
+}
+
+function emitToolMessage(acc, st, text) {
+  if (text != null) acc.text = text;
+  const msg = { role: 'assistant', content: text ?? acc.text,
+    engineMessageId: acc.engineMessageId,
+    ...(acc.thinking ? { thinking: acc.thinking } : {}),
+    ...(acc.toolCalls.length ? { toolCalls: acc.toolCalls.map((tc) => ({ ...tc })) } : {}) };
+  const fingerprint = JSON.stringify(msg);
+  if (fingerprint !== acc.sentMessage) {
+    acc.sentMessage = fingerprint;
+    st.emit({ type: 'message', msg });
+    const existing = st.added.findIndex((m) => m.role === 'assistant' && m.engineMessageId === acc.engineMessageId);
+    if (existing < 0) st.added.push(msg); else st.added[existing] = msg;
+  }
+  acc.messageEmitted = true;
+  for (const tc of acc.toolCalls) emitToolResult(acc, st, tc.id);
+}
+
 function translate(rec, st) {
   const d = rec.data || {};
   // T-ML79: bukti hidup untuk watchdog runPhase — event run-aktivitas
@@ -627,6 +701,7 @@ function translate(rec, st) {
   // berjalan" (diam panjang saat eksekusi tool adalah normal, bukan macet).
   const accOf = (msgId) => {
     const a = st.msgs.get(msgId) || newAcc();
+    a.engineMessageId = `${st.sid || ''}:${msgId}`;
     st.msgs.set(msgId, a);
     st.lastAcc = a;
     return a;
@@ -650,54 +725,34 @@ function translate(rec, st) {
     }
     case 'session.tool.input.started': {
       const acc = accOf(d.assistantMessageID);
-      acc.toolIndex[d.id] = { name: d.name, args: {} };
+      acc.toolIndex[d.id] = { ...acc.toolIndex[d.id], name: d.name };
+      if (acc.toolCalls.some((tc) => tc.id === d.id)) putTool(acc, st, d.id, d.name);
       break;
     }
     case 'session.tool.called': {
       const acc = accOf(d.assistantMessageID);
-      const info = acc.toolIndex[d.id];
-      const name = (info && info.name) || 'tool';
-      const args = d.input ?? {};
-      if (info) info.args = args;
-      acc.toolCalls.push({ id: d.id, name, args });
-      st.emit({ type: 'tool', id: d.id, name, args });
+      putTool(acc, st, d.id, d.name, d.input);
+      if (acc.messageEmitted) emitToolMessage(acc, st);
       break;
     }
     case 'session.tool.succeeded':
     case 'session.tool.success': {
       const acc = accOf(d.assistantMessageID);
-      const output = d.output != null ? String(d.output)
-        : (d.content != null ? String(d.content) : '(kosong)');
-      st.emit({ type: 'toolend', id: d.id, ok: true, output: output.slice(0, 4000) });
-      acc.results.set(d.id, { content: output, ok: true });
+      putTool(acc, st, d.id, d.name, d.input);
+      finishTool(acc, st, d.id, d.output ?? d.content, true, d.meta ?? d.metadata);
+      if (acc.messageEmitted) emitToolMessage(acc, st);
       break;
     }
     case 'session.tool.failed': {
       const acc = accOf(d.assistantMessageID);
-      const err = d.error || {};
-      const message = typeof err === 'string' ? err
-        : (err && err.message) ? err.message : String(err);
-      st.emit({ type: 'toolend', id: d.id, ok: false, output: message.slice(0, 4000) });
-      acc.results.set(d.id, { content: message, ok: false });
+      putTool(acc, st, d.id, d.name, d.input);
+      finishTool(acc, st, d.id, d.error ?? d.output ?? d.content, false, d.meta ?? d.metadata);
+      if (acc.messageEmitted) emitToolMessage(acc, st);
       break;
     }
     case 'session.step.ended': {
       const acc = accOf(d.assistantMessageID);
-      const msg = {
-        role: 'assistant',
-        content: d.text != null ? d.text : acc.text,
-        ...(acc.thinking ? { thinking: acc.thinking } : {}),
-        ...(acc.toolCalls.length ? { toolCalls: acc.toolCalls } : {}),
-      };
-      st.emit({ type: 'message', msg });
-      st.added.push(msg);
-      // toolresult untuk tiap tool call pada pesan ini.
-      for (const tc of acc.toolCalls) {
-        const r = acc.results.get(tc.id) || { content: '(kosong)', ok: true };
-        const toolMsg = { role: 'tool', content: r.content, toolCallId: tc.id, name: tc.name };
-        st.emit({ type: 'toolresult', msg: toolMsg });
-        st.added.push(toolMsg);
-      }
+      emitToolMessage(acc, st, d.text);
       break;
     }
     case 'session.usage.updated': {
@@ -743,20 +798,15 @@ function translate(rec, st) {
           }
           break;
         case 'tool': {
-          const id = part.id;
-          const name = part.name || 'tool';
-          const args = part.args ?? {};
-          if (part.state === 'pending' || part.state === 'running') {
-            if (!acc.toolCalls.some((tc) => tc.id === id)) {
-              acc.toolCalls.push({ id, name, args });
-              st.emit({ type: 'tool', id, name, args });
-            }
-          } else if (part.state === 'completed' || part.state === 'failed') {
-            const ok = part.state !== 'failed' && !(part.error || part.status === 'error');
-            const output = part.output != null ? String(part.output) : '(kosong)';
-            st.emit({ type: 'toolend', id, ok, output: output.slice(0, 4000) });
-            acc.results.set(id, { content: output, ok });
+          const state = typeof part.state === 'object' && part.state ? part.state : part;
+          const status = typeof part.state === 'string' ? part.state : state.status;
+          const id = part.callID || part.id;
+          putTool(acc, st, id, part.name || part.tool, state.input ?? part.args);
+          if (['completed', 'failed', 'error'].includes(status)) {
+            const ok = !['failed', 'error'].includes(status) && !state.error && part.status !== 'error';
+            finishTool(acc, st, id, state.error ?? state.output, ok, state.metadata ?? part.metadata);
           }
+          if (acc.messageEmitted) emitToolMessage(acc, st);
           break;
         }
       }
@@ -766,22 +816,7 @@ function translate(rec, st) {
       if (d.message?.role !== 'assistant') break;
       const msgId = d.message.id;
       const acc = accOf(msgId);
-      if (acc.fallbackEmitted) break;
-      acc.fallbackEmitted = true;
-      const msg = {
-        role: 'assistant',
-        content: d.message.content != null ? d.message.content : acc.text,
-        ...(acc.thinking ? { thinking: acc.thinking } : {}),
-        ...(acc.toolCalls.length ? { toolCalls: acc.toolCalls } : {}),
-      };
-      st.emit({ type: 'message', msg });
-      st.added.push(msg);
-      for (const tc of acc.toolCalls) {
-        const r = acc.results.get(tc.id) || { content: '(kosong)', ok: true };
-        const toolMsg = { role: 'tool', content: r.content, toolCallId: tc.id, name: tc.name };
-        st.emit({ type: 'toolresult', msg: toolMsg });
-        st.added.push(toolMsg);
-      }
+      emitToolMessage(acc, st, d.message.content);
       break;
     }
     default:

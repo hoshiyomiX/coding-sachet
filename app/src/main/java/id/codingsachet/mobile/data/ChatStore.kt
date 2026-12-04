@@ -14,6 +14,7 @@ data class ToolCall(
     val id: String,
     val name: String,
     val args: kotlinx.serialization.json.JsonElement = kotlinx.serialization.json.JsonObject(emptyMap()),
+    val engineMessageId: String? = null,
 )
 
 /** A chat message, in the wire format the agent server understands. */
@@ -38,6 +39,9 @@ data class Msg(
     val modelRole: String? = null,
     /** Explicit tool completion status; old history may not have this evidence. */
     val toolOk: Boolean? = null,
+    val engineMessageId: String? = null,
+    val toolData: kotlinx.serialization.json.JsonElement? = null,
+    val toolMetadata: kotlinx.serialization.json.JsonObject? = null,
 )
 
 @Serializable
@@ -57,12 +61,15 @@ data class Session(
     var partialAssistant: Msg? = null,
     var revision: Long = 0,
     var agent: String = "build",
+    var partialToolResults: List<Msg> = emptyList(),
 ) {
     fun wireHistory(): List<Msg> = messages.toList()
 
     fun restorePartial() {
-        partialAssistant?.let { messages.add(it) }
+        partialAssistant?.let { messages.upsertEngineMessage(it) }
+        partialToolResults.forEach { messages.upsertEngineMessage(it) }
         partialAssistant = null
+        partialToolResults = emptyList()
     }
 }
 

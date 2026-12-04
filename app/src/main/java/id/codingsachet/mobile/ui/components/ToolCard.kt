@@ -17,6 +17,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -46,7 +47,7 @@ import kotlinx.serialization.json.contentOrNull
 @Composable
 internal fun toolGlyph(name: String): Pair<String, Color> {
     val c = MaterialTheme.colorScheme
-    return when (name) {
+    return when (toolKind(name)) {
         "bash" -> "$" to c.primary
         "read_file", "read" -> "R" to c.secondary
         "write_file", "write" -> "W" to sachetSuccess()
@@ -59,7 +60,7 @@ internal fun toolGlyph(name: String): Pair<String, Color> {
     }
 }
 
-internal fun toolLabel(name: String, s: id.codingsachet.mobile.ui.SachetStrings): String = when (name) {
+internal fun toolLabel(name: String, s: id.codingsachet.mobile.ui.SachetStrings): String = when (toolKind(name)) {
     "bash" -> s.toolBash
     "read_file", "read" -> s.toolRead
     "write_file", "write" -> s.toolWrite
@@ -73,16 +74,37 @@ internal fun toolLabel(name: String, s: id.codingsachet.mobile.ui.SachetStrings)
 }
 
 /** One line summary of the tool call shown when collapsed. */
-internal fun summarize(card: ToolCardUi): String = when (card.name) {
+internal fun toolKind(name: String): String = when (name.lowercase()) {
+    "shell", "terminal", "run_shell", "bash" -> "bash"
+    "read", "read_file", "read_lines" -> "read"
+    "write", "write_file" -> "write"
+    "list", "ls", "list_dir" -> "list_dir"
+    else -> name.lowercase()
+}
+
+internal fun summarize(card: ToolCardUi): String = when (toolKind(card.name)) {
     "bash" -> firstJsonField(card.args, "command") ?: card.args.lineSequence().firstOrNull() ?: ""
-    "read_file", "read", "write_file", "write", "edit" ->
-        firstJsonField(card.args, "filePath") ?: firstJsonField(card.args, "path") ?: firstJsonField(card.args, "file_path") ?: ""
-    "glob" -> firstJsonField(card.args, "pattern") ?: firstJsonField(card.args, "path") ?: ""
-    "grep" -> firstJsonField(card.args, "pattern") ?: firstJsonField(card.args, "query") ?: ""
+    "read", "write", "edit" -> fileSummary(card)
+    "glob", "grep" -> searchSummary(card)
     "list_dir" -> firstJsonField(card.args, "path") ?: ""
     "todowrite" -> firstJsonField(card.args, "todos")?.take(40) ?: ""
     else -> card.args.take(60)
 }.take(72)
+
+internal fun searchSummary(card: ToolCardUi): String = listOfNotNull(
+    firstJsonField(card.args, "pattern") ?: firstJsonField(card.args, "query"),
+    firstJsonField(card.args, "path")?.let { "path=$it" },
+    firstJsonField(card.args, "include")?.let { "include=$it" },
+).joinToString(" · ")
+
+internal fun fileSummary(card: ToolCardUi): String {
+    val path = firstJsonField(card.args, "filePath") ?: firstJsonField(card.args, "path")
+        ?: firstJsonField(card.args, "file_path") ?: ""
+    val start = firstJsonField(card.args, "offset") ?: firstJsonField(card.args, "from")
+    val count = firstJsonField(card.args, "limit") ?: firstJsonField(card.args, "count")
+    // Preserve the engine's argument units rather than guessing line conventions.
+    return listOfNotNull(path.takeIf { it.isNotBlank() }, start?.let { "offset=$it" }, count?.let { "limit=$it" }).joinToString(" · ")
+}
 
 internal fun firstJsonField(json: String, field: String): String? = runCatching {
     val value = (Json.parseToJsonElement(json) as? JsonObject)?.get(field)
@@ -118,6 +140,7 @@ private fun statusText(card: ToolCardUi): String {
 fun ToolCard(card: ToolCardUi) {
     val s = LocalStrings.current
     var open by remember(card.id) { mutableStateOf(false) }
+    var argumentsOpen by remember(card.id) { mutableStateOf(false) }
     val (letter, glyphColor) = toolGlyph(card.name)
 
     Column(Modifier.fillMaxWidth().animateContentSize()) {
@@ -164,18 +187,54 @@ fun ToolCard(card: ToolCardUi) {
             )
         }
         if (open) {
-            if (card.args.isNotBlank()) {
+            val english = Graph.prefs.lang == "en"
+            val kind = toolKind(card.name)
+            Text(card.name, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(8.dp))
+            if (kind == "bash") {
                 CodePanel(
-                    if (card.name == "bash") firstJsonField(card.args, "command") ?: card.args else card.args.trim(),
-                    if (card.name == "bash") "$ · shell" else if (Graph.prefs.lang == "en") "Arguments · JSON" else "Argumen · JSON",
+                    firstJsonField(card.args, "command") ?: card.args,
+                    if (english) "Command · shell" else "Perintah · shell",
                 )
+                val cwd = firstJsonField(card.args, "workdir") ?: firstJsonField(card.args, "cwd")
+                    ?: card.metadata?.get("cwd")?.let { (it as? JsonPrimitive)?.contentOrNull }
+                cwd?.let { Text("cwd · $it", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall) }
+            } else if (kind in listOf("read", "write", "edit", "grep", "glob", "list_dir")) {
+                CodePanel(when (kind) {
+                    "read", "write", "edit" -> fileSummary(card)
+                    "grep", "glob" -> searchSummary(card)
+                    else -> firstJsonField(card.args, "path").orEmpty()
+                },
+                    if (english) "Target" else "Sasaran")
+            }
+            if (card.args.isNotBlank()) {
+                TextButton(onClick = { argumentsOpen = !argumentsOpen }) {
+                    Text(if (english) "Arguments · JSON" else "Argumen · JSON")
+                }
+                if (argumentsOpen || kind !in listOf("bash", "read", "write", "edit", "grep", "glob", "list_dir")) {
+                    CodePanel(card.args.trim(), if (english) "Arguments · JSON" else "Argumen · JSON")
+                }
             }
             if (card.output != null) {
+                val exit = (card.metadata?.get("exitCode") ?: card.metadata?.get("exit")) as? JsonPrimitive
+                if (exit != null) Text("exit · ${exit.content}", style = MaterialTheme.typography.labelSmall)
+                val truncated = (card.metadata?.get("truncated") as? JsonPrimitive)?.content == "true"
+                if (truncated) Text(if (english) "Output is truncated; copying includes only the available content."
+                    else "Keluaran dipotong; salinan hanya memuat isi yang tersedia.", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 CodePanel(
                     card.output,
-                    if (Graph.prefs.lang == "en") "Output" else "Keluaran",
+                    when (kind) {
+                        "read" -> if (english) "File contents" else "Isi file"
+                        "grep", "glob", "list_dir" -> if (english) "Search results" else "Hasil pencarian"
+                        else -> if (english) "Output" else "Keluaran"
+                    },
                     Modifier.padding(top = 6.dp, bottom = 8.dp),
                 )
+                val diff = card.metadata?.get("diff") as? JsonPrimitive
+                if (diff?.isString == true) CodePanel(diff.content, "Diff")
+                if (argumentsOpen) {
+                    card.data?.let { CodePanel(it.toString(), if (english) "Structured result · JSON" else "Hasil terstruktur · JSON") }
+                    card.metadata?.takeIf { it.isNotEmpty() }?.let { CodePanel(it.toString(), "Metadata · JSON") }
+                }
             }
         }
     }

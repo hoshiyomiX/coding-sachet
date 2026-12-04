@@ -76,6 +76,28 @@ rendering Compose, maupun APK final.
 
 ## Workflow stock OpenCode
 
+### Kontrak hasil tool
+
+Bridge menggabungkan event panggilan/hasil berdasarkan sesi, pesan engine, dan ID
+panggilan. Replay memperbarui entri yang sama; hasil terlambat dan snapshot tool
+yang sudah selesai tetap disimpan. Langkah tanpa hasil tidak menghasilkan sukses
+buatan. ID native tetap dipakai untuk percakapan engine; kunci UI memakai identitas
+pesan agar ID panggilan yang sama pada pesan berbeda tidak tertukar.
+
+Teks, blok konten, objek hasil, status eksplisit, dan metadata engine dipertahankan.
+Representasi tampilan dibatasi 128 Ki karakter dengan penanda truncation dan ukuran
+asal; live dan riwayat memakai teks yang sama. Data terstruktur disertakan bila
+ukurannya masih dalam batas. Panel shell menampilkan perintah, cwd dan exit bila
+tersedia; file menampilkan sasaran/window baca; pencarian menampilkan pola dan scope.
+Argumen mentah dan hasil/metadata JSON dapat dibuka tanpa menjalankan ulang tool.
+Checkpoint menyimpan panggilan dan hasil yang sudah selesai untuk pemulihan setelah
+aplikasi terhenti. Field tambahan bersifat opsional bagi riwayat lama.
+
+Tes mock mencakup replay, terminal-only, hasil terlambat, ID yang dipakai ulang,
+struktur campuran, keluaran kosong, serta truncation. Smoke CI kedua engine juga
+memeriksa satu panggilan bash beserta status, hasil tersimpan, dan kesamaan output
+live/riwayat. Build Android dan smoke binary asli tetap memerlukan CI.
+
 Koreksi dari Release run `47144933231`: smoke 2.4.2 lulus, tetapi 1.19.6
 menolak konfigurasi sampling sebelum request provider dengan error
 `http.body cannot overlay protocol-owned field(s): temperature, top_p, max_tokens`.

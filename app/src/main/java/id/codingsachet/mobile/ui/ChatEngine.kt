@@ -8,6 +8,7 @@ import id.codingsachet.mobile.data.Msg
 import id.codingsachet.mobile.data.Session
 import id.codingsachet.mobile.data.ToolCall
 import id.codingsachet.mobile.data.snapshotSession
+import id.codingsachet.mobile.data.upsertEngineMessage
 import id.codingsachet.mobile.api.Provider
 import id.codingsachet.mobile.runtime.RuntimeState
 import kotlinx.coroutines.CoroutineScope
@@ -21,9 +22,11 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -41,10 +44,15 @@ data class ToolCardUi(
      *  an interrupted round (e.g. server killed mid-tool) — rendered
      *  "terputus…", never "berjalan…". */
     val interrupted: Boolean = false,
+    val metadata: JsonObject? = null,
+    val data: JsonElement? = null,
+    val nativeId: String = id,
+    val messageId: String? = null,
 )
 
 /** What is being streamed right now, below the persisted history. */
 data class LiveTurn(
+    val historyRevision: Long = 0,
     val queued: Boolean = false,
     val thinking: String = "",
     val text: String = "",
@@ -254,10 +262,23 @@ class ChatEngine(val session: Session) {
 
     private fun checkpointPartial() {
         val l = live.value ?: return
-        session.partialAssistant = if (l.text.isNotEmpty() || l.thinking.isNotEmpty()) Msg(
-            role = "assistant", content = l.text, thinking = l.thinking.takeIf { it.isNotEmpty() },
+        val messageId = l.cards.firstOrNull()?.messageId
+        val existing = session.messages.lastOrNull { messageId != null && it.role == "assistant" && it.engineMessageId == messageId }
+        session.partialAssistant = if (l.text.isNotEmpty() || l.thinking.isNotEmpty() || l.cards.isNotEmpty()) Msg(
+            role = "assistant", content = l.text.ifEmpty { existing?.content.orEmpty() },
+            thinking = l.thinking.takeIf { it.isNotEmpty() } ?: existing?.thinking,
             model = l.model, modelRole = l.modelRole,
+            toolCalls = (existing?.toolCalls.orEmpty() + l.cards.map {
+                ToolCall(it.nativeId, it.name,
+                    runCatching { Json.parseToJsonElement(it.args) }.getOrDefault(JsonObject(emptyMap())), it.messageId)
+            }).reversed().distinctBy { toolIdentity(it.id, it.engineMessageId) }.reversed().takeIf { it.isNotEmpty() },
+            engineMessageId = messageId,
         ) else null
+        session.partialToolResults = l.cards.filter { it.output != null }.map { card ->
+            Msg(role = "tool", content = card.output.orEmpty(), toolCallId = card.nativeId,
+                name = card.name, toolOk = card.ok, engineMessageId = card.messageId,
+                toolData = card.data, toolMetadata = card.metadata)
+        }
         if (System.currentTimeMillis() - checkpointAt >= 1000) {
             checkpointAt = System.currentTimeMillis()
             persist()
@@ -266,9 +287,8 @@ class ChatEngine(val session: Session) {
 
     private fun preservePartial() {
         checkpointPartial()
-        session.partialAssistant?.let { session.messages.add(it) }
-        session.partialAssistant = null
-        live.value = live.value?.copy(text = "", thinking = "")
+        session.restorePartial()
+        live.value = live.value?.copy(text = "", thinking = "", cards = emptyList())
         persist()
     }
 
@@ -387,39 +407,56 @@ class ChatEngine(val session: Session) {
             "tool" -> {
                 receivedAnything = true
                 val card = ToolCardUi(
-                    id = ev.str("id"),
+                    id = toolIdentity(ev.str("id"), ev.strOrNull("engineMessageId")),
                     name = ev.str("name"),
                     args = pretty(ev["args"]),
+                    nativeId = ev.str("id"),
+                    messageId = ev.strOrNull("engineMessageId"),
                 )
-                live.value = live.value?.copy(cards = live.value!!.cards + card, waiting = null, reconnect = null)
+                live.value = live.value?.let { l ->
+                    val old = l.cards.find { it.id == card.id }
+                    val updated = old?.copy(name = card.name, args = card.args) ?: card
+                    l.copy(cards = if (old == null) l.cards + updated else l.cards.map { if (it.id == card.id) updated else it },
+                        waiting = null, reconnect = null)
+                }
+                checkpointPartial()
             }
             "toolend" -> {
                 receivedAnything = true
-                completedToolStatus[ev.str("id")] = ev.boolean("ok")
+                val id = toolIdentity(ev.str("id"), ev.strOrNull("engineMessageId"))
+                completedToolStatus[id] = ev.boolean("ok")
                 live.value = live.value?.let { l ->
                     l.copy(cards = l.cards.map {
-                        if (it.id == ev.str("id")) it.copy(output = ev.str("output"), ok = ev.boolean("ok")) else it
+                        if (it.id == id) it.copy(output = ev.str("output"), ok = ev.boolean("ok"),
+                            metadata = ev["toolMetadata"] as? JsonObject, data = ev["toolData"]) else it
                     }, waiting = null, reconnect = null)
                 }
+                checkpointPartial()
+                persist()
             }
             "message" -> {
                 val m = ev["msg"]?.jsonObject ?: return
                 session.partialAssistant = null
+                session.partialToolResults = emptyList()
                 receivedAnything = true
-                roundsDone++
-                session.messages += Msg(
+                val messageId = m.strOrNull("engineMessageId")
+                val existing = session.messages.indexOfFirst { messageId != null && it.role == "assistant" && it.engineMessageId == messageId }
+                if (existing < 0) roundsDone++
+                val message = Msg(
                     role = m.str("role"),
                     content = m.str("content"),
                     thinking = m.strOrNull("thinking"),
                     toolCalls = m["toolCalls"]?.jsonArray?.map { tc ->
                         val o = tc.jsonObject
-                        ToolCall(id = o.str("id"), name = o.str("name"), args = o["args"] ?: JsonObject(emptyMap()))
+                        ToolCall(id = o.str("id"), name = o.str("name"), args = o["args"] ?: JsonObject(emptyMap()), engineMessageId = messageId)
                     },
                     model = if (m.str("role") == "assistant") confirmedModel ?: runModel else null,
                     modelRole = if (m.str("role") == "assistant") {
                         if (isBuild) ROLE_EXECUTOR else ROLE_ORCHESTRATOR
                     } else null,
+                    engineMessageId = messageId,
                 )
+                session.messages.upsertEngineMessage(message)
                 // The streamed text and cards are now part of the persisted
                 // history; clear the live copies so they are not shown twice.
                 live.value = live.value?.copy(thinking = "", text = "", cards = emptyList())
@@ -428,13 +465,22 @@ class ChatEngine(val session: Session) {
             "toolresult" -> {
                 val m = ev["msg"]?.jsonObject ?: return
                 receivedAnything = true
-                session.messages += Msg(
+                val messageId = m.strOrNull("engineMessageId")
+                val callId = m.str("toolCallId")
+                val result = Msg(
                     role = "tool",
                     content = m.str("content"),
                     toolCallId = m.str("toolCallId"),
                     name = m.str("name"),
-                    toolOk = completedToolStatus.remove(m.str("toolCallId")),
+                    toolOk = (m["toolOk"] as? JsonPrimitive)?.booleanOrNull
+                        ?: completedToolStatus.remove(toolIdentity(callId, messageId)),
+                    engineMessageId = messageId,
+                    toolData = m["toolData"],
+                    toolMetadata = m["toolMetadata"] as? JsonObject,
                 )
+                completedToolStatus.remove(toolIdentity(callId, messageId))
+                session.messages.upsertEngineMessage(result)
+                live.value = live.value?.copy(waiting = null)
                 persist()
             }
             "usage" -> {
@@ -639,6 +685,7 @@ class ChatEngine(val session: Session) {
 
     fun persist() {
         session.revision++
+        live.value = live.value?.copy(historyRevision = session.revision)
         val snapshot = snapshotSession(session)
         Graph.appScope.launch(Dispatchers.IO) { Graph.chats.save(snapshot) }
     }
