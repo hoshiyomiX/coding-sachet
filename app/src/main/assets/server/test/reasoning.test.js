@@ -34,9 +34,11 @@ test('model reasoning is isolated between Plan and Build and legacy rejects over
     const config = JSON.parse(fs.readFileSync(path.join(dir, 'opencode', 'opencode.json')));
     const models = Object.values(config.provider)[0].models;
     assert.deepEqual(models.plan.options, { temperature: 0.5, reasoningEffort: 'high' });
-    assert.deepEqual(models.build.options, { temperature: 0.5, body: {
+    assert.deepEqual(models.build.options, { temperature: 0.5,
       enable_thinking: true, thinking_level: 'deep', thinking_budget: 2048,
-    } });
+    });
+    assert.equal(Object.hasOwn(models.build.options, 'body'), false,
+      'compatible model body fields must be flat so OpenCode migrates them into a body overlay');
     assert.throws(() => _internals.writeOpencodeConfig(dir, {
       provider: { id: 'custom', baseUrl: 'http://localhost/v1' }, model: 'plan', apiKey: 'test',
       options: { modelReasoning: { other: { effort: 'high' } } },

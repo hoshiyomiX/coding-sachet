@@ -8,6 +8,7 @@ const path = require('node:path');
 if (!process.env.SACHET_OC_BIN) throw new Error('Set SACHET_OC_BIN to a real OpenCode executable');
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sachet-real-engine-'));
 process.env.SACHET_OC_STATE_DIR = path.join(dir, 'state');
+process.env.SACHET_OC_TRACE_TOOL_SHAPES = '1';
 process.env.SACHET_WORKDIR = path.join(dir, 'work');
 fs.mkdirSync(process.env.SACHET_WORKDIR);
 const { startMockGateway } = require('../app/src/main/assets/server/test/mock-gateway');
@@ -159,6 +160,7 @@ function assertToolContract(messages, events, id, marker) {
   } catch (error) {
     // Only structural diagnostics: no prompts, credentials or provider bodies.
     console.error(JSON.stringify({ providerRequests: gateway.requests.length,
+      providerRequestFields: gateway.requests.map((request) => Object.keys(request)),
       appEventTypes: events.map((e) => e.type), aborted: controller.signal.aborted }));
     throw error;
   } finally {

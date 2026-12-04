@@ -60,6 +60,9 @@ function validate(value, metadata, models) {
 
 // 2.4.2 exposes reasoningEffort natively on both Chat and Responses transports.
 // Other controls are API body fields, exposed only by explicit parameter metadata.
+// V1-compatible model options must be flat: OpenCode's compatibleModel migrator
+// moves unknown keys into the model body overlay. A nested `options.body` is a
+// reserved provider setting and is not migrated into that overlay.
 function settings(options) {
   if (!options) return {};
   const body = {};
@@ -68,7 +71,7 @@ function settings(options) {
   if (options.thinking !== undefined) body.enable_thinking = options.thinking;
   return {
     ...(options.effort !== undefined ? { reasoningEffort: options.effort } : {}),
-    ...(Object.keys(body).length ? { body } : {}),
+    ...body,
   };
 }
 

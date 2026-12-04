@@ -98,6 +98,22 @@ struktur campuran, keluaran kosong, serta truncation. Smoke CI kedua engine juga
 memeriksa satu panggilan bash beserta status, hasil tersimpan, dan kesamaan output
 live/riwayat. Build Android dan smoke binary asli tetap memerlukan CI.
 
+Release run `47336523038` pada `1303502` gagal pada kedua smoke engine:
+1.19.6 mengirim event tool tetapi panggilannya tidak tersimpan, sedangkan
+2.4.2 tidak meneruskan `enable_thinking` ke body provider. Pemetaan reasoning
+kini menulis field body sebagai opsi model kompatibilitas yang datar, agar
+migrator 2.4.2 memindahkannya ke overlay body model. `reasoningEffort` tetap
+memakai opsi native. Bridge juga menerima field ID panggilan eksplisit dan
+alias identitas pesan, serta mengabaikan completion tanpa ID agar tidak
+membuat hasil yatim. Regresi mock mencakup replay hasil gagal dan korelasi
+riwayat untuk variasi ID tersebut.
+
+Bentuk field event 1.19.6 belum terbukti dari log run yang gagal; smoke kini
+mencatat nama/tipe field event tool dan nama field request provider tanpa
+mencetak argumen atau body. Assertion kontrak tool dan reasoning tetap ketat.
+Perbaikan engine asli dan build APK masih harus dikonfirmasi oleh run CI
+berikutnya; kelulusan tes mock lokal belum membuktikan kelulusan smoke asli.
+
 Koreksi dari Release run `47144933231`: smoke 2.4.2 lulus, tetapi 1.19.6
 menolak konfigurasi sampling sebelum request provider dengan error
 `http.body cannot overlay protocol-owned field(s): temperature, top_p, max_tokens`.

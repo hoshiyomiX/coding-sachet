@@ -66,3 +66,33 @@ test('empty and bounded results have identical streaming and history representat
     } else assert.equal(saved.content, output);
   }
 });
+
+test('explicit native call IDs preserve replay, arguments and failed completion', () => {
+  for (const key of ['callID', 'callId', 'toolCallID', 'toolCallId']) {
+    const { state, events, send } = run();
+    const identity = { [key]: 'native', assistantMessageID: undefined, messageID: 'm' };
+    send('session.tool.input.started', { ...identity, toolName: 'bash' });
+    send('session.tool.called', { ...identity, args: { command: 'false' } });
+    send('session.step.ended', { messageID: 'm', assistantMessageID: undefined });
+    const failure = { ...identity, error: { message: 'exit 1' }, metadata: { exitCode: 1 } };
+    send('session.tool.failed', failure);
+    send('session.tool.failed', failure);
+    const calls = state.added.flatMap((message) => message.toolCalls || []);
+    assert.deepEqual(calls, [{ id: 'native', name: 'bash', args: { command: 'false' } }]);
+    const results = state.added.filter((message) => message.role === 'tool');
+    assert.equal(results.length, 1);
+    assert.equal(results[0].toolCallId, 'native');
+    assert.equal(results[0].toolOk, false);
+    assert.equal(results[0].toolMetadata.exitCode, 1);
+    assert.equal(results[0].engineMessageId, state.added[0].engineMessageId);
+    assert.equal(events.filter((event) => event.type === 'toolend').length, 1);
+  }
+});
+
+test('native completion without call identity never creates an orphan result', () => {
+  const { state, events, send } = run();
+  send('session.tool.success', { name: 'bash', output: 'orphan' });
+  send('session.step.ended', {});
+  assert.equal(events.some((event) => event.type === 'toolend'), false);
+  assert.equal(state.added.some((message) => message.role === 'tool'), false);
+});

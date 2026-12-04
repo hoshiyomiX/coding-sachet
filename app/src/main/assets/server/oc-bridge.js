@@ -664,6 +664,7 @@ function emitToolResult(acc, st, id) {
 }
 
 function finishTool(acc, st, id, value, ok, metadata) {
+  if (!id) return;
   const result = { ...toolOutput(value, metadata), toolOk: ok };
   if (JSON.stringify(acc.results.get(id)) === JSON.stringify(result)) return;
   acc.results.set(id, result);
@@ -691,6 +692,12 @@ function emitToolMessage(acc, st, text) {
 
 function translate(rec, st) {
   const d = rec.data || {};
+  if (process.env.SACHET_OC_TRACE_TOOL_SHAPES === '1' && rec.type?.startsWith('session.tool.')) {
+    // Opt-in CI diagnostics: field names/types only, never arguments or output.
+    log.dbg('oc', 'tool event shape', JSON.stringify({ type: rec.type,
+      fields: Object.fromEntries(Object.entries(d).map(([key, value]) =>
+        [key, value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value])) }));
+  }
   // T-ML79: bukti hidup untuk watchdog runPhase — event run-aktivitas
   // (compaction, form/permission, inbox) tidak lolos `translate` (tidak
   // mengubah akumulator pesan) sehingga `lastEventTime` tidak ikut maju;
@@ -706,6 +713,11 @@ function translate(rec, st) {
     st.lastAcc = a;
     return a;
   };
+  // Accept explicit call-ID fields as well as `id`, preserving provider IDs.
+  // Missing identity must never emit an orphan end.
+  const toolId = () => d.id ?? d.callID ?? d.callId ?? d.toolCallID ?? d.toolCallId;
+  const toolAcc = () => accOf(d.assistantMessageID ?? d.messageID ?? d.messageId);
+  const toolName = () => d.name ?? d.toolName ?? d.tool;
   switch (rec.type) {
     case 'session.reasoning.delta': {
       const acc = accOf(d.assistantMessageID);
@@ -724,34 +736,36 @@ function translate(rec, st) {
       break;
     }
     case 'session.tool.input.started': {
-      const acc = accOf(d.assistantMessageID);
-      acc.toolIndex[d.id] = { ...acc.toolIndex[d.id], name: d.name };
-      if (acc.toolCalls.some((tc) => tc.id === d.id)) putTool(acc, st, d.id, d.name);
+      const acc = toolAcc();
+      const id = toolId();
+      if (!id) break;
+      acc.toolIndex[id] = { ...acc.toolIndex[id], name: toolName() };
+      if (acc.toolCalls.some((tc) => tc.id === id)) putTool(acc, st, id, toolName());
       break;
     }
     case 'session.tool.called': {
-      const acc = accOf(d.assistantMessageID);
-      putTool(acc, st, d.id, d.name, d.input);
+      const acc = toolAcc();
+      putTool(acc, st, toolId(), toolName(), d.input ?? d.args);
       if (acc.messageEmitted) emitToolMessage(acc, st);
       break;
     }
     case 'session.tool.succeeded':
     case 'session.tool.success': {
-      const acc = accOf(d.assistantMessageID);
-      putTool(acc, st, d.id, d.name, d.input);
-      finishTool(acc, st, d.id, d.output ?? d.content, true, d.meta ?? d.metadata);
+      const acc = toolAcc();
+      putTool(acc, st, toolId(), toolName(), d.input ?? d.args);
+      finishTool(acc, st, toolId(), d.output ?? d.content, true, d.meta ?? d.metadata);
       if (acc.messageEmitted) emitToolMessage(acc, st);
       break;
     }
     case 'session.tool.failed': {
-      const acc = accOf(d.assistantMessageID);
-      putTool(acc, st, d.id, d.name, d.input);
-      finishTool(acc, st, d.id, d.error ?? d.output ?? d.content, false, d.meta ?? d.metadata);
+      const acc = toolAcc();
+      putTool(acc, st, toolId(), toolName(), d.input ?? d.args);
+      finishTool(acc, st, toolId(), d.error ?? d.output ?? d.content, false, d.meta ?? d.metadata);
       if (acc.messageEmitted) emitToolMessage(acc, st);
       break;
     }
     case 'session.step.ended': {
-      const acc = accOf(d.assistantMessageID);
+      const acc = toolAcc();
       emitToolMessage(acc, st, d.text);
       break;
     }
