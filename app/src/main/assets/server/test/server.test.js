@@ -78,9 +78,16 @@ test('HTTP chat route: engine oc-only — tanpa biner → error JELAS, tanpa fal
 
 test('HTTP models retain reasoning metadata and chat rejects unsupported model controls', async (t) => {
   const http = require('node:http');
+  let modelRequests = 0;
   const gateway = http.createServer((req, res) => {
+    assert.equal(req.url, '/v1/models', 'validation must never probe paid chat generation');
+    modelRequests++;
     res.setHeader('content-type', 'application/json');
-    res.end(JSON.stringify({ data: [{ id: 'reasoner', capabilities: { reasoning: { effort: ['low', 'high'] } } }] }));
+    res.end(JSON.stringify({ data: [
+      { id: 'reasoner', capabilities: { reasoning: { effort: ['low', 'high'] } } },
+      { id: 'variant-model', variants: [{ id: 'deep', settings: { reasoningEffort: 'high' } }] },
+      { id: 'unknown-model' },
+    ] }));
   });
   await new Promise((resolve) => gateway.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise((resolve) => gateway.close(resolve)));
@@ -92,8 +99,11 @@ test('HTTP models retain reasoning metadata and chat rejects unsupported model c
   const headers = { 'x-sachet-key': 'sk-test-123', 'content-type': 'application/json' };
   for (let i = 0; i < 2; i++) {
     const catalog = await (await fetch(base + '/api/models', { headers })).json();
-    assert.deepEqual(catalog.models, ['reasoner']);
+    assert.deepEqual(catalog.models, ['reasoner', 'unknown-model', 'variant-model']);
     assert.deepEqual(catalog.reasoning.reasoner.effort, ['low', 'high']);
+    assert.deepEqual(catalog.reasoning['variant-model'].effort, ['high']);
+    assert.equal(catalog.reasoning['variant-model'].effortKnown, true);
+    assert.equal(catalog.reasoning['unknown-model'].effortKnown, false);
   }
   const response = await fetch(base + '/api/chat', { method: 'POST', headers,
     body: JSON.stringify({ model: 'reasoner', messages: [{ role: 'user', content: 'hi' }],
@@ -101,6 +111,23 @@ test('HTTP models retain reasoning metadata and chat rejects unsupported model c
   });
   assert.equal(response.status, 400);
   assert.match((await response.json()).error, /Default provider/);
+  const unknown = await fetch(base + '/api/chat', { method: 'POST', headers,
+    body: JSON.stringify({ model: 'unknown-model', messages: [{ role: 'user', content: 'hi' }],
+      options: { modelReasoning: { 'unknown-model': { effort: 'high' } } } }),
+  });
+  assert.equal(unknown.status, 400);
+  assert.match((await unknown.json()).error, /effort.*belum diketahui/);
+  for (const [model, options] of [
+    ['variant-model', { modelReasoning: { 'variant-model': { effort: 'high' } } }],
+    ['unknown-model', {}],
+  ]) {
+    const accepted = await fetch(base + '/api/engine/prewarm', { method: 'POST', headers,
+      body: JSON.stringify({ model, options }),
+    });
+    assert.equal(accepted.status, 503, 'declared effort/default must pass validation and reach the missing engine');
+    assert.match((await accepted.json()).error, /biner opencode/);
+  }
+  assert.equal(modelRequests, 1, 'UI and chat/prewarm validation must use the same cached gateway catalog');
 });
 
 test('HTTP chat rejects invalid model options before opening SSE', async (t) => {

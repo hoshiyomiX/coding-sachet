@@ -565,7 +565,7 @@ fun ChatScreen(
                             enabled = !busyNow,
                             label = { Text("Build") },
                         )
-                        id.codingsachet.mobile.ui.components.ReasoningControls(
+                        id.codingsachet.mobile.ui.components.EffortControls(
                             model = if (selectedAgent == "plan") Graph.prefs.orchestratorEffective
                                 else Graph.prefs.executorEffective.ifBlank { Graph.prefs.orchestratorEffective },
                             enabled = !busyNow,

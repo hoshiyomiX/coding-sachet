@@ -9,7 +9,7 @@ const { _internals } = require('../oc-bridge');
 
 test('reasoning controls require explicit gateway metadata, not a model-name guess', () => {
   assert.deepEqual(reasoning.capabilities({ id: 'gpt-high-thinking', reasoning: true }),
-    { effort: [], thinkingLevel: [], thinking: false });
+    { effort: [], effortKnown: false, thinkingLevel: [], thinking: false });
   const caps = reasoning.capabilities({ capabilities: { reasoning: { effort: ['default', 'low', 'high', 'high'] } },
     parameters: { thinking_level: { enum: ['minimal', 'deep'] }, enable_thinking: { type: 'boolean' },
       thinking_budget: { minimum: 1024, maximum: 8192 } } });
@@ -21,6 +21,22 @@ test('reasoning controls require explicit gateway metadata, not a model-name gue
     assert.throws(() => reasoning.validate(invalid, { m: caps }, ['m']));
   }
   assert.throws(() => reasoning.validate(options, {}, ['m']));
+});
+
+test('effort catalog contract matches the Android direct fallback fixtures', async (t) => {
+  const fixtures = require('../../../../test/resources/effort-capabilities.json');
+  for (const fixture of fixtures) await t.test(fixture.name, () => {
+    const caps = reasoning.capabilities(fixture.model);
+    assert.deepEqual(caps.effort, fixture.effort);
+    assert.equal(caps.effortKnown, fixture.known);
+    for (const effort of caps.effort) {
+      const selected = { m: { effort } };
+      assert.deepEqual({ ...reasoning.validate(selected, { m: caps }, ['m']) }, selected);
+      assert.deepEqual(reasoning.settings(selected.m), { reasoningEffort: effort });
+    }
+    assert.throws(() => reasoning.validate({ m: { effort: 'undeclared' } }, { m: caps }, ['m']));
+  });
+  assert.deepEqual(reasoning.settings({}), {}, 'provider default must omit the effort override');
 });
 
 test('model reasoning is isolated between Plan and Build and legacy rejects overrides', () => {

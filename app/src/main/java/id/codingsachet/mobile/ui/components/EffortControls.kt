@@ -18,15 +18,26 @@ import kotlinx.serialization.json.*
 
 /** Shared editor used beside the selected model in Settings and chat. */
 @Composable
-fun ReasoningControls(model: String, enabled: Boolean = true, modifier: Modifier = Modifier, onChanged: () -> Unit = {}) {
+fun EffortControls(model: String, enabled: Boolean = true, modifier: Modifier = Modifier, onChanged: () -> Unit = {}) {
     val prefs = Graph.prefs
     val provider = prefs.active
+    key(model, provider.id, provider.baseUrl, prefs.engineVersion, prefs.apiKey) {
+        EffortEditor(model, enabled, modifier, onChanged)
+    }
+}
+
+@Composable
+private fun EffortEditor(model: String, enabled: Boolean, modifier: Modifier, onChanged: () -> Unit) {
+    val prefs = Graph.prefs
+    val provider = prefs.active
+    val apiKey = prefs.apiKey
     val english = prefs.lang == "en"
-    var open by remember(model, provider.baseUrl, prefs.engineVersion) { mutableStateOf(false) }
-    var selected by remember(model, provider.baseUrl, prefs.engineVersion) { mutableStateOf(prefs.reasoningFor(model)) }
+    val saved = prefs.reasoningFor(model)
+    var open by remember { mutableStateOf(false) }
+    var selected by remember(saved) { mutableStateOf(saved) }
     TextButton(modifier = modifier, enabled = enabled && model.isNotBlank(), onClick = { open = true }) {
-        val summary = selected.entries.joinToString(" · ") { it.value.jsonPrimitive.content }
-        Text("Reasoning · ${summary.ifBlank { if (english) "Default provider" else "Bawaan provider" }}",
+        val effort = (selected["effort"] as? JsonPrimitive)?.contentOrNull
+        Text("Effort · ${effort ?: if (english) "Default" else "Bawaan"}",
             maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
     if (open) {
@@ -35,9 +46,10 @@ fun ReasoningControls(model: String, enabled: Boolean = true, modifier: Modifier
         var error by remember { mutableStateOf<String?>(null) }
         var draft by remember { mutableStateOf(selected) }
         var budget by remember { mutableStateOf((draft["thinkingBudget"] as? JsonPrimitive)?.content.orEmpty()) }
-        LaunchedEffect(model, provider.baseUrl) {
-            Graph.api.models(prefs.apiKey, provider).fold(
-                { caps = Graph.api.reasoningCapabilities(provider, model) },
+        var showThinking by remember { mutableStateOf(selected.keys.any { it != "effort" }) }
+        LaunchedEffect(model, provider, apiKey) {
+            Graph.api.models(apiKey, provider).fold(
+                { caps = Graph.api.reasoningCapabilities(apiKey, provider, model) },
                 { error = it.message },
             )
             loading = false
@@ -59,32 +71,46 @@ fun ReasoningControls(model: String, enabled: Boolean = true, modifier: Modifier
         }.exceptionOrNull()?.message
         AlertDialog(
             onDismissRequest = { open = false },
-            title = { Text("Reasoning · $model") },
+            title = { Text("Effort · $model") },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(if (english) "Saved for this provider, model and engine. Plan and Build share it when using the same model."
                         else "Disimpan untuk provider, model, dan engine ini. Plan dan Build berbagi pengaturan jika modelnya sama.")
                     if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
                     error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                    if (legacy) Text(if (english) "OpenCode 1.19.6: reasoning controls are not yet supported. Provider defaults apply."
-                        else "OpenCode 1.19.6: kontrol reasoning belum didukung. Menggunakan bawaan provider.")
-                    else if (!loading && !caps.available) Text(if (english) "The gateway does not declare reasoning controls for this model. Provider defaults apply."
-                        else "Gateway belum menyatakan kontrol reasoning model ini. Menggunakan bawaan provider.")
+                    if (legacy) Text(if (english) "Effort overrides are unavailable with this engine. Provider defaults apply."
+                        else "Pengaturan effort belum tersedia pada engine ini. Menggunakan bawaan provider.")
+                    else if (!loading && error == null && caps.effort.isEmpty()) {
+                        Text(if (caps.effortKnown) {
+                            if (english) "The gateway declares no selectable effort levels. Provider defaults apply."
+                            else "Gateway tidak menyediakan level effort yang dapat dipilih. Menggunakan bawaan provider."
+                        } else {
+                            if (english) "Effort support is unknown: the model catalog does not list its levels. Provider defaults apply."
+                            else "Dukungan effort belum diketahui: katalog model tidak mencantumkan levelnya. Menggunakan bawaan provider."
+                        })
+                    }
                     TextButton(onClick = { draft = buildJsonObject { }; budget = "" }) {
                         Text(if (english) "Default provider" else "Bawaan provider")
                     }
                     if (!legacy && !loading && error == null) {
-                        if (caps.effort.isNotEmpty()) ReasoningLevels("Reasoning effort", caps.effort, draft["effort"]) { update("effort", it) }
-                        if (caps.thinking) ReasoningLevels("Thinking", listOf("true", "false"), draft["thinking"], boolean = true) { update("thinking", it) }
-                        if (draft["thinking"] != JsonPrimitive(false)) {
-                            if (caps.thinkingLevel.isNotEmpty()) ReasoningLevels("Thinking level", caps.thinkingLevel, draft["thinkingLevel"]) { update("thinkingLevel", it) }
-                            if (caps.budgetMin != null) OutlinedTextField(
-                                value = budget,
-                                onValueChange = { budget = it; update("thinkingBudget", null) },
-                                label = { Text("Thinking budget (${caps.budgetMin}–${caps.budgetMax})") },
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                singleLine = true, modifier = Modifier.fillMaxWidth(),
-                            )
+                        ModelLevels("Effort", caps.effort, draft["effort"]) { update("effort", it) }
+                        if (caps.thinking || caps.thinkingLevel.isNotEmpty() || caps.budgetMin != null || draft.keys.any { it != "effort" }) {
+                            TextButton(onClick = { showThinking = !showThinking }) {
+                                Text(if (english) "Thinking options" else "Opsi thinking")
+                            }
+                            if (showThinking) {
+                                if (caps.thinking) ModelLevels("Thinking", listOf("true", "false"), draft["thinking"], boolean = true) { update("thinking", it) }
+                                if (draft["thinking"] != JsonPrimitive(false)) {
+                                    if (caps.thinkingLevel.isNotEmpty()) ModelLevels("Thinking level", caps.thinkingLevel, draft["thinkingLevel"]) { update("thinkingLevel", it) }
+                                    if (caps.budgetMin != null) OutlinedTextField(
+                                        value = budget,
+                                        onValueChange = { budget = it; update("thinkingBudget", null) },
+                                        label = { Text("Thinking budget (${caps.budgetMin}–${caps.budgetMax})") },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        singleLine = true, modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                            }
                         }
                     }
                     if (!loading && validation != null && (draft.isNotEmpty() || budget.isNotBlank())) Text(validation, color = MaterialTheme.colorScheme.error)
@@ -107,7 +133,7 @@ fun ReasoningControls(model: String, enabled: Boolean = true, modifier: Modifier
 }
 
 @Composable
-private fun ReasoningLevels(label: String, levels: List<String>, selected: JsonElement?, boolean: Boolean = false, onSelect: (JsonElement?) -> Unit) {
+private fun ModelLevels(label: String, levels: List<String>, selected: JsonElement?, boolean: Boolean = false, onSelect: (JsonElement?) -> Unit) {
     Text(label, style = MaterialTheme.typography.labelMedium)
     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         FilterChip(selected = selected == null, onClick = { onSelect(null) }, label = { Text("Default") })

@@ -151,23 +151,35 @@ Kedua pilihan menggunakan agent bawaan engine tanpa mengganti prompt atau izin.
 Engine yang tidak menyediakan pemilihan agent tetap dapat menjalankan Build
 dengan satu model. Permintaan Plan atau dua model ditolak dengan pesan yang jelas.
 
-## Kontrol reasoning per model
+## Effort per model
 
-Chat dan Settings memakai editor reasoning yang sama. Pilihan disimpan menurut
+Chat dan Settings memakai editor Effort yang sama. Ringkasan tombol hanya menampilkan
+effort; toggle, level, dan budget thinking tersedia di bagian Opsi thinking.
+Pilihan disimpan menurut
 provider, endpoint, model, dan versi engine; Plan/Build dengan model berbeda
 memiliki pilihan independen. Model yang sama berbagi pilihan. Bawaan provider
 mengirim tanpa override. Preview Settings dan request chat memakai builder yang
 sama; perubahan reasoning menyegarkan konfigurasi serve sebelum turn berikutnya.
 
-Kontrol hanya muncul bila katalog gateway menyatakan kemampuan secara eksplisit:
-`capabilities.reasoning.effort` atau `parameters.reasoning_effort.enum`,
-`parameters.thinking_level.enum`, `parameters.enable_thinking.type=boolean`, serta
-batas `minimum`/`maximum` integer pada `parameters.thinking_budget`. Nama model
-dan flag `reasoning: true` tidak cukup untuk menentukan level yang diterima.
-Tanpa metadata tersebut, editor menjelaskan bahwa bawaan provider berlaku.
+Level effort hanya muncul bila katalog gateway menyatakan kemampuan secara eksplisit.
+Prioritas sumber: `parameters.reasoning_effort.enum`, `capabilities.reasoning.effort`,
+lalu `reasoning.effort`. Array kosong eksplisit tidak ditimpa fallback variant.
+Jika enum tidak tersedia, nilai effort eksplisit pada `variants` array/object
+dibaca dari `settings.reasoningEffort`, `options.reasoningEffort`,
+`body.reasoning_effort`, `body.reasoning.effort`, atau `reasoningEffort` langsung.
+Variant nonaktif diabaikan; nama variant serta budget tidak menyatakan level effort.
+Opsi thinking tetap mengikuti `parameters.thinking_level.enum`,
+`parameters.enable_thinking.type=boolean`, serta batas `minimum`/`maximum` integer
+pada `parameters.thinking_budget`. Nama model dan flag `reasoning: true` tidak cukup
+untuk menentukan level yang diterima. Tanpa metadata effort, editor menyatakan
+**dukungan belum diketahui**; enum kosong menyatakan tidak ada level yang dapat
+dipilih. Keduanya memakai bawaan provider tanpa mengirim override effort.
 
 `/api/models` mempertahankan daftar string `models` dan menambahkan metadata
-`reasoning`, termasuk respons cache. `/api/chat` memvalidasi `modelReasoning`
+`reasoning`, termasuk `effortKnown` serta respons cache. Cache Android juga
+dipisahkan menurut API key agar katalog akun lain tidak mengisi editor aktif.
+Parser server dan fallback langsung Android diuji dengan fixture effort yang sama.
+`/api/chat` dan prewarm memvalidasi `modelReasoning`
 terhadap katalog dan model Plan/Build aktif sebelum SSE. Level tidak dikenal,
 budget di luar batas, opsi untuk model lain, dan konflik thinking nonaktif dengan
 level/budget ditolak. Opsi tidak dibuang diam-diam.
@@ -178,6 +190,13 @@ provider dan menolak override reasoning. Smoke CI memeriksa effort pada request
 Chat Completions dan Responses, field thinking pada Chat Completions, serta
 penolakan override pada 1.19.6 sebelum request provider. Assertion baru ini masih
 memerlukan eksekusi CI dengan binary asli; validasi lokal memakai mock saja.
+
+Validasi fix Effort pada 5 Desember 2026: suite server lulus 146/146 dengan
+variabel runtime sesi diisolasi dari proses tes. Tiga tes Kotlin/JUnit lulus
+melalui compiler standalone, termasuk 14 fixture metadata yang sama dengan server.
+Regresi HTTP memeriksa cache katalog, penerimaan effort dari variant, penolakan
+level tak dikenal, dan bawaan provider pada model tanpa metadata. Build APK serta
+rendering Compose masih memerlukan CI/perangkat dengan Android SDK.
 
 Konfigurasi yang dihasilkan aplikasi hanya mengatur provider dan opsi model.
 Tidak ada agent `sachet-*`, prompt workflow default, izin global `allow`,

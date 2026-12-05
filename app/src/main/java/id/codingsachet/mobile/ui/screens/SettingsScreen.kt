@@ -647,10 +647,10 @@ private fun JsonConfigSection(engineVersion: String) {
     val reasoningPlan = reasoningDual?.get("orchestrator")?.jsonPrimitive?.content ?: Graph.prefs.model
     val reasoningBuild = reasoningDual?.get("executor")?.jsonPrimitive?.content ?: reasoningPlan
     Text("Plan · $reasoningPlan", style = MaterialTheme.typography.labelMedium)
-    id.codingsachet.mobile.ui.components.ReasoningControls(reasoningPlan, onChanged = { reasoningRevision++ })
+    id.codingsachet.mobile.ui.components.EffortControls(reasoningPlan, onChanged = { reasoningRevision++ })
     if (reasoningBuild != reasoningPlan) {
         Text("Build · $reasoningBuild", style = MaterialTheme.typography.labelMedium)
-        id.codingsachet.mobile.ui.components.ReasoningControls(reasoningBuild, onChanged = { reasoningRevision++ })
+        id.codingsachet.mobile.ui.components.EffortControls(reasoningBuild, onChanged = { reasoningRevision++ })
     }
     ocSheet?.let { which ->
         OcModelSheet(

@@ -29,10 +29,10 @@ import java.util.concurrent.TimeUnit
  * to the right gateway.
  */
 class AgentApi(private val port: () -> Int) {
-    private val reasoningCatalog = java.util.concurrent.ConcurrentHashMap<String, Map<String, id.codingsachet.mobile.ui.ReasoningCapabilities>>()
+    private val reasoningCatalog = java.util.concurrent.ConcurrentHashMap<Triple<String, String, String>, Map<String, id.codingsachet.mobile.ui.ReasoningCapabilities>>()
 
-    fun reasoningCapabilities(provider: Provider, model: String): id.codingsachet.mobile.ui.ReasoningCapabilities =
-        reasoningCatalog[provider.id + "|" + provider.baseUrl]?.get(model)
+    fun reasoningCapabilities(apiKey: String, provider: Provider, model: String): id.codingsachet.mobile.ui.ReasoningCapabilities =
+        reasoningCatalog[Triple(provider.id, provider.baseUrl, apiKey)]?.get(model)
             ?: id.codingsachet.mobile.ui.ReasoningCapabilities()
 
     val json = Json { ignoreUnknownKeys = true }
@@ -163,7 +163,7 @@ class AgentApi(private val port: () -> Int) {
             val body = r.body.string()
             if (!r.isSuccessful) throw IOException(errorOf(body, r.code))
             val payload = json.parseToJsonElement(body).jsonObject
-            reasoningCatalog[provider.id + "|" + provider.baseUrl] =
+            reasoningCatalog[Triple(provider.id, provider.baseUrl, apiKey)] =
                 (payload["reasoning"] as? JsonObject)?.mapNotNull { (modelId, value) ->
                     (value as? JsonObject)?.let { modelId to id.codingsachet.mobile.ui.ModelReasoning.capabilities(it) }
                 }?.toMap().orEmpty()
@@ -184,7 +184,7 @@ class AgentApi(private val port: () -> Int) {
             if (!r.isSuccessful) throw IOException(errorOf(body, r.code))
             json.parseToJsonElement(body).jsonObject["data"]!!.jsonArray
                 .also { models ->
-                    reasoningCatalog[provider.id + "|" + provider.baseUrl] = models.mapNotNull { value ->
+                    reasoningCatalog[Triple(provider.id, provider.baseUrl, apiKey)] = models.mapNotNull { value ->
                         val item = value as? JsonObject ?: return@mapNotNull null
                         val modelId = (item["id"] as? JsonPrimitive)?.content ?: return@mapNotNull null
                         modelId to id.codingsachet.mobile.ui.ModelReasoning.gatewayCapabilities(item)

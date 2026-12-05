@@ -5,6 +5,32 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ModelReasoningTest {
+    @Test fun effortCatalogMatchesServerContract() {
+        val fixtures = Json.parseToJsonElement(requireNotNull(javaClass.getResource("/effort-capabilities.json")).readText()).jsonArray
+        for (value in fixtures) {
+            val fixture = value.jsonObject
+            val name = fixture.getValue("name").jsonPrimitive.content
+            val expected = fixture.getValue("effort").jsonArray.map { it.jsonPrimitive.content }
+            val known = fixture.getValue("known").jsonPrimitive.boolean
+            val caps = ModelReasoning.gatewayCapabilities(fixture.getValue("model").jsonObject)
+            assertEquals(name, expected, caps.effort)
+            assertEquals(name, known, caps.effortKnown)
+            // The normalized /api/models response and direct gateway fallback agree.
+            val normalized = ModelReasoning.capabilities(buildJsonObject {
+                put("effort", fixture.getValue("effort"))
+                put("effortKnown", known)
+            })
+            assertEquals(name, caps.effort, normalized.effort)
+            assertEquals(name, caps.effortKnown, normalized.effortKnown)
+            for (effort in expected) ModelReasoning.validate(buildJsonObject { put("effort", effort) }, caps)
+            assertThrows(name, IllegalArgumentException::class.java) {
+                ModelReasoning.validate(buildJsonObject { put("effort", "undeclared") }, caps)
+            }
+        }
+        // Older local servers have no effortKnown flag; nonempty levels still work.
+        assertTrue(ModelReasoning.capabilities(Json.parseToJsonElement("""{"effort":["high"]}""").jsonObject).effortKnown)
+    }
+
     @Test fun explicitCapabilitiesAndProviderDefaults() {
         val caps = ModelReasoning.gatewayCapabilities(Json.parseToJsonElement("""{
             "capabilities":{"reasoning":{"effort":["default","low","high"]}},

@@ -1,0 +1,82 @@
+[
+  {
+    "name": "model ID alone leaves effort unknown",
+    "model": {"id": "gpt-high-thinking"},
+    "effort": [], "known": false
+  },
+  {
+    "name": "generic reasoning flags do not declare effort",
+    "model": {"reasoning": true, "capabilities": {"reasoning": {"supported": true}}},
+    "effort": [], "known": false
+  },
+  {
+    "name": "explicit capability levels are sanitized and deduplicated",
+    "model": {"capabilities": {"reasoning": {"effort": ["default", "low", "medium", "xhigh", "low", 1, true, null, {}, ["high"], "bad level", "HIGH", ""]}}},
+    "effort": ["low", "medium", "xhigh"], "known": true
+  },
+  {
+    "name": "legacy effort metadata survives a generic capability flag",
+    "model": {"capabilities": {"reasoning": true}, "reasoning": {"effort": ["high"]}},
+    "effort": ["high"], "known": true
+  },
+  {
+    "name": "API parameter enum takes precedence over generic capabilities",
+    "model": {"parameters": {"reasoning_effort": {"enum": ["medium"]}}, "capabilities": {"reasoning": {"effort": ["low", "high"]}}},
+    "effort": ["medium"], "known": true
+  },
+  {
+    "name": "empty generic levels do not hide an API parameter enum",
+    "model": {"parameters": {"reasoning_effort": {"enum": ["low", "high"]}}, "capabilities": {"reasoning": {"effort": []}}},
+    "effort": ["low", "high"], "known": true
+  },
+  {
+    "name": "empty API enum overrides variant presets",
+    "model": {"parameters": {"reasoning_effort": {"enum": []}}, "variants": [{"id": "deep", "settings": {"reasoningEffort": "high"}}]},
+    "effort": [], "known": true
+  },
+  {
+    "name": "variant settings and explicit API body fields declare effort",
+    "model": {"variants": [
+      {"id": "fast", "settings": {"reasoningEffort": "low"}},
+      {"id": "balanced", "options": {"reasoningEffort": "medium"}},
+      {"id": "deep", "body": {"reasoning_effort": "high"}},
+      {"id": "deeper", "body": {"reasoning": {"effort": "xhigh"}}},
+      {"id": "old", "reasoningEffort": "minimal"},
+      {"id": "duplicate", "settings": {"reasoningEffort": "high"}},
+      {"id": "provider", "settings": {"reasoningEffort": "default"}},
+      {"id": "disabled", "disabled": true, "settings": {"reasoningEffort": "max"}},
+      {"id": "none"}, null, true
+    ]},
+    "effort": ["low", "medium", "high", "xhigh", "minimal"], "known": true
+  },
+  {
+    "name": "object variant catalogs use values rather than variant names",
+    "model": {"variants": {"fast": {"reasoningEffort": "low"}, "deep": {"settings": {"reasoningEffort": "high"}}, "max": {}}},
+    "effort": ["low", "high"], "known": true
+  },
+  {
+    "name": "variant names and thinking budgets never imply effort",
+    "model": {"variants": [{"id": "high", "settings": {"thinkingBudget": 4096}}, {"id": "low", "body": {"enable_thinking": true}}]},
+    "effort": [], "known": false
+  },
+  {
+    "name": "explicit capability list restricts variant fallback",
+    "model": {"capabilities": {"reasoning": {"effort": ["low"]}}, "variants": [{"settings": {"reasoningEffort": "high"}}]},
+    "effort": ["low"], "known": true
+  },
+  {
+    "name": "explicit empty capability list means no selectable levels",
+    "model": {"capabilities": {"reasoning": {"effort": []}}, "variants": [{"settings": {"reasoningEffort": "high"}}]},
+    "effort": [], "known": true
+  },
+  {
+    "name": "default-only variant declares no override levels",
+    "model": {"variants": [{"settings": {"reasoningEffort": "default"}}]},
+    "effort": [], "known": true
+  },
+  {
+    "name": "malformed metadata does not create support",
+    "model": {"parameters": {"reasoning_effort": {"enum": "high"}}, "capabilities": {"reasoning": {"effort": false}}, "variants": ["high", {"settings": {"reasoningEffort": true}}, {"body": {"reasoning_effort": "bad level"}}]},
+    "effort": [], "known": false
+  }
+]

@@ -9,38 +9,71 @@ data class ReasoningCapabilities(
     val thinking: Boolean = false,
     val budgetMin: Long? = null,
     val budgetMax: Long? = null,
+    val effortKnown: Boolean = effort.isNotEmpty(),
 ) {
     val available: Boolean get() = effort.isNotEmpty() || thinkingLevel.isNotEmpty() || thinking || budgetMin != null
 }
 
 object ModelReasoning {
+    private val levelPattern = Regex("[a-z0-9_-]{1,32}")
+
+    private fun level(value: JsonElement?): JsonPrimitive? = (value as? JsonPrimitive)?.takeIf {
+        it.isString && it.content.matches(levelPattern)
+    }
+
+    private fun levels(value: JsonElement?): List<String> = (value as? JsonArray)?.mapNotNull {
+        level(it)?.content?.takeIf { v -> v != "default" }
+    }?.distinct().orEmpty()
+
+    /** Same precedence as server/reasoning.js; shared fixtures cover both paths. */
+    private fun effortCapabilities(model: JsonObject): Pair<List<String>, Boolean> {
+        val parameter = (model["parameters"] as? JsonObject)?.get("reasoning_effort") as? JsonObject
+        val capability = (model["capabilities"] as? JsonObject)?.get("reasoning") as? JsonObject
+        val reasoning = model["reasoning"] as? JsonObject
+        val declared = listOf(parameter?.get("enum"), capability?.get("effort"), reasoning?.get("effort"))
+            .firstOrNull { it is JsonArray }
+        if (declared != null) return levels(declared) to true
+
+        val variants = when (val value = model["variants"]) {
+            is JsonArray -> value.toList()
+            is JsonObject -> value.values.toList()
+            else -> emptyList()
+        }
+        val values = variants.mapNotNull { value ->
+            val variant = value as? JsonObject ?: return@mapNotNull null
+            if (variant["disabled"] == JsonPrimitive(true)) return@mapNotNull null
+            val settings = variant["settings"] as? JsonObject
+            val options = variant["options"] as? JsonObject
+            val body = variant["body"] as? JsonObject
+            listOf(settings?.get("reasoningEffort"), options?.get("reasoningEffort"),
+                body?.get("reasoning_effort"), (body?.get("reasoning") as? JsonObject)?.get("effort"),
+                variant["reasoningEffort"]).firstNotNullOfOrNull { level(it) }
+        }
+        return levels(JsonArray(values)) to values.isNotEmpty()
+    }
+
     fun gatewayCapabilities(model: JsonObject): ReasoningCapabilities {
-        val reasoning = ((model["capabilities"] as? JsonObject)?.get("reasoning") as? JsonObject)
-            ?: model["reasoning"] as? JsonObject
         val parameters = model["parameters"] as? JsonObject
         fun parameter(name: String) = parameters?.get(name) as? JsonObject
-        fun levels(value: JsonElement?) = (value as? JsonArray)?.mapNotNull {
-            (it as? JsonPrimitive)?.takeIf { p -> p.isString && p.content.matches(Regex("[a-z0-9_-]{1,32}")) && p.content != "default" }?.content
-        }?.distinct().orEmpty()
+        val (effort, effortKnown) = effortCapabilities(model)
         val budget = parameter("thinking_budget")
         val min = (budget?.get("minimum") as? JsonPrimitive)?.longOrNull
         val max = (budget?.get("maximum") as? JsonPrimitive)?.longOrNull
         val validBudget = min != null && max != null && min >= 0 && max >= min && max <= 9007199254740991L
-        return ReasoningCapabilities(levels(reasoning?.get("effort") ?: parameter("reasoning_effort")?.get("enum")),
+        return ReasoningCapabilities(effort,
             levels(parameter("thinking_level")?.get("enum")),
             (parameter("enable_thinking")?.get("type") as? JsonPrimitive)?.content == "boolean",
-            min.takeIf { validBudget }, max.takeIf { validBudget })
+            min.takeIf { validBudget }, max.takeIf { validBudget }, effortKnown)
     }
 
     fun capabilities(value: JsonObject): ReasoningCapabilities {
-        fun levels(key: String) = (value[key] as? JsonArray)?.mapNotNull {
-            (it as? JsonPrimitive)?.contentOrNull
-        }.orEmpty()
+        val effort = levels(value["effort"])
         val budget = value["budget"] as? JsonObject
-        return ReasoningCapabilities(levels("effort"), levels("thinkingLevel"),
+        return ReasoningCapabilities(effort, levels(value["thinkingLevel"]),
             (value["thinking"] as? JsonPrimitive)?.booleanOrNull == true,
             (budget?.get("min") as? JsonPrimitive)?.longOrNull,
-            (budget?.get("max") as? JsonPrimitive)?.longOrNull)
+            (budget?.get("max") as? JsonPrimitive)?.longOrNull,
+            (value["effortKnown"] as? JsonPrimitive)?.booleanOrNull ?: effort.isNotEmpty())
     }
 
     fun validate(options: JsonObject, caps: ReasoningCapabilities) {

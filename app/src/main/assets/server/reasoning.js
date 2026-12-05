@@ -2,16 +2,39 @@
 
 // Only explicit gateway metadata is authoritative. A model name or a generic
 // `reasoning: true` flag does not establish which controls its API accepts.
+const levelPattern = /^[a-z0-9_-]{1,32}$/;
+const object = (value) => value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+const levels = (value) => Array.isArray(value)
+  ? [...new Set(value.filter((v) => typeof v === 'string' && levelPattern.test(v) && v !== 'default'))] : [];
+
+function effortCapabilities(model) {
+  // An API parameter enum is more specific than generic model capabilities.
+  // An explicit empty list is authoritative, including over variant presets.
+  const declarations = [model?.parameters?.reasoning_effort?.enum,
+    model?.capabilities?.reasoning?.effort, model?.reasoning?.effort];
+  const declared = declarations.find(Array.isArray);
+  if (declared !== undefined) return { effort: levels(declared), effortKnown: true };
+
+  // Gateway-declared OpenCode variants can carry effort without an enum.
+  // Never treat variant IDs, thinking budgets or model names as effort levels.
+  const variants = Array.isArray(model?.variants) ? model.variants : Object.values(object(model?.variants));
+  const values = [];
+  for (const variant of variants) {
+    if (!variant || variant.disabled === true) continue;
+    const value = [variant.settings?.reasoningEffort, variant.options?.reasoningEffort,
+      variant.body?.reasoning_effort, variant.body?.reasoning?.effort, variant.reasoningEffort]
+      .find((v) => typeof v === 'string' && levelPattern.test(v));
+    if (value !== undefined) values.push(value);
+  }
+  return { effort: levels(values), effortKnown: values.length > 0 };
+}
+
 function capabilities(model) {
-  const reasoning = model?.capabilities?.reasoning || model?.reasoning || {};
   const parameters = model?.parameters || {};
-  const levels = (value) => Array.isArray(value)
-    ? [...new Set(value.filter((v) => typeof v === 'string' && /^[a-z0-9_-]{1,32}$/.test(v) && v !== 'default'))] : [];
-  const effort = levels(reasoning.effort || parameters.reasoning_effort?.enum);
   const thinkingLevel = levels(parameters.thinking_level?.enum);
   const budget = parameters.thinking_budget;
   return {
-    effort,
+    ...effortCapabilities(model),
     thinkingLevel,
     thinking: parameters.enable_thinking?.type === 'boolean',
     ...(Number.isSafeInteger(budget?.minimum) && Number.isSafeInteger(budget?.maximum) &&
@@ -52,7 +75,11 @@ function validate(value, metadata, models) {
         : key === 'thinkingLevel' ? caps?.thinkingLevel?.includes(v)
         : key === 'thinking' ? caps?.thinking === true
         : caps?.budget && v >= caps.budget.min && v <= caps.budget.max;
-      if (!supported) throw new Error(`Gateway belum menyatakan dukungan ${key}=${v} untuk ${model}; pilih Default provider`);
+      if (!supported) {
+        if (key === 'effort' && !caps?.effortKnown && !caps?.effort?.length)
+          throw new Error(`Dukungan effort untuk ${model} belum diketahui; pilih Default provider`);
+        throw new Error(`Gateway belum menyatakan dukungan ${key}=${v} untuk ${model}; pilih Default provider`);
+      }
     }
   }
   return clean;
