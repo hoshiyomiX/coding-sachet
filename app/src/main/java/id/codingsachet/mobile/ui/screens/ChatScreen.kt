@@ -199,13 +199,10 @@ fun ChatScreen(
         if (intent != ChatIntent.None) onIntentConsumed()
     }
 
-    // One engine per session, kept for the lifetime of the screen so a
-    // running stream survives switching back and forth between chats.
-    val engines = remember { HashMap<String, ChatEngine>() }
-    DisposableEffect(Unit) {
-        onDispose { engines.values.forEach { it.dispose() } }
-    }
-    val engine = current?.let { engines.getOrPut(it.id) { ChatEngine(it) } }
+    // Runs belong to the application, so navigation and activity recreation
+    // can reattach to the same stream without cancelling it.
+    val engines = Graph.chatRuns
+    val engine = current?.let { engines.get(it) }
 
     // ---------- sisa token (chip di kanan atas kolom chat) ----------
     // APInex (/v1/subscription) dan 100milionseek (header x-quota-*, T-ML52);
@@ -229,8 +226,12 @@ fun ChatScreen(
             )
         }
     }
-    LaunchedEffect(engine) { engine?.onTurnFinished = { refreshQuota(); treeVersion++ } }
-    LaunchedEffect(Unit) { refreshQuota() }
+    DisposableEffect(engine) {
+        val finished: () -> Unit = { refreshQuota(); treeVersion++ }
+        engine?.onTurnFinished = finished
+        onDispose { engine?.let { if (it.onTurnFinished === finished) it.onTurnFinished = null } }
+    }
+    LaunchedEffect(engine) { refreshQuota(); treeVersion++ }
     LaunchedEffect(runtimeState) { if (runtimeState is RuntimeState.Running) refreshQuota() }
 
     // T-ML73: dot koneksi gateway real-time (2 warna). Probe periodik
@@ -350,7 +351,7 @@ fun ChatScreen(
         if (pendingSend) {
             pendingSend = false
             if (input.isNotBlank()) {
-                val e = engines.getOrPut(ns.id) { ChatEngine(ns) }
+                val e = engines.get(ns)
                 // T-ML72: orchestrator efektif, bukan model mentah prefs.
                 if (e.send(input, Graph.prefs.orchestratorEffective, selectedAgent)) input = ""
             }
@@ -428,7 +429,7 @@ fun ChatScreen(
                                         // the deleted chat file would be rewritten
                                         // (resurrected) and the stream would keep
                                         // burning tokens in the background.
-                                        engines.remove(sess.id)?.dispose()
+                                        engines.remove(sess.id)
                                         Graph.chats.delete(sess)
                                         Graph.chats.reload()
                                         sessionsVersion++
@@ -637,7 +638,7 @@ fun ChatScreen(
                                         // the null branch above — the elvis keeps
                                         // the compiler's null-safety satisfied.
                                         val target = current ?: return@FilledIconButton
-                                        val e = engines.getOrPut(target.id) { ChatEngine(target) }
+                                        val e = engines.get(target)
                                         // Keep the typed text when the turn cannot
                                         // start (e.g. still busy) — it is not lost.
                                         // T-ML72: kirim dengan orchestrator efektif
@@ -823,7 +824,7 @@ fun ChatScreen(
             onConfirm = { newText ->
                 editTarget = null
                 val sess = current ?: return@EditMessageDialog
-                val e = engines.getOrPut(sess.id) { ChatEngine(sess) }
+                val e = engines.get(sess)
                 // Keep the dialog text when the turn cannot start (busy).
                 // T-ML72: model pengirim = orchestrator efektif (model chat
                 // aktif atau yang dipilih di top bar).

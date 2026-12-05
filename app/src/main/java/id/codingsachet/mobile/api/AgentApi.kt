@@ -1,6 +1,5 @@
 package id.codingsachet.mobile.api
 
-import id.codingsachet.mobile.BuildConfig
 import id.codingsachet.mobile.Logx
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -39,6 +38,8 @@ class AgentApi(private val port: () -> Int) {
     @Volatile var engineError: String? = null
         private set
     @Volatile var engineVersion: String? = null
+        private set
+    @Volatile var serverInstanceId: String? = null
         private set
 
     private val client: OkHttpClient = OkHttpClient.Builder()
@@ -93,7 +94,9 @@ class AgentApi(private val port: () -> Int) {
     }
 
     /** Returns the server version string, or null when it does not answer. */
-    suspend fun health(): String? = withContext(Dispatchers.IO) {
+    suspend fun health(): String? = probeHealth()?.version
+
+    suspend fun probeHealth(): ServerHealth? = withContext(Dispatchers.IO) {
         engineError = null
         engineVersion = null
         try {
@@ -103,13 +106,16 @@ class AgentApi(private val port: () -> Int) {
                     return@withContext null
                 }
                 val o = json.parseToJsonElement(r.body.string()).jsonObject
+                val instance = o["instanceId"]?.jsonPrimitive?.contentOrNull.orEmpty()
                 engineVersion = o["engineVersion"]?.jsonPrimitive?.contentOrNull
                 engineError = if (o["chatReady"]?.jsonPrimitive?.content == "true") null
                     else o["engineError"]?.jsonPrimitive?.content ?: "Engine chat OpenCode belum siap"
                 check(o["chatReady"]?.jsonPrimitive?.content == "true") {
                     engineError.orEmpty()
                 }
-                o["version"]?.jsonPrimitive?.content
+                val version = o["version"]?.jsonPrimitive?.contentOrNull ?: return@withContext null
+                serverInstanceId = instance.takeIf { it.isNotBlank() }
+                ServerHealth(version, instance, o["pendingRuns"]?.jsonPrimitive?.content?.toIntOrNull() ?: -1)
             }
         } catch (e: Exception) {
             Logx.d("api", "health tidak menjawab: ${e.javaClass.simpleName} ${e.message?.take(80)}")
@@ -359,13 +365,10 @@ class AgentApi(private val port: () -> Int) {
 
     // ---------- chat (SSE) ----------
 
-    /** Why an SSE chat stream ended in an error (T-ML27 P3).
-     *  EOF = the socket closed mid-stream: on this localhost hop that is
-     *  the server-died signature (the server always writes error+done
-     *  events before closing on real faults, and a user stop cancels the
-     *  call instead). CONNECT = refused before a response (server down or
-     *  restarting). Both are retryable once the server is healthy again. */
-    enum class ErrorKind { EOF, CONNECT, HTTP }
+    /** Transport loss alone does not prove server death. Retry STREAM or
+     *  CONNECT only after a fresh probe confirms the backend has no run left.
+     *  Invalid SSE and HTTP failures are surfaced without automatic replay. */
+    enum class ErrorKind { STREAM, CONNECT, PROTOCOL, HTTP }
 
     /** Prepare the configured engine without creating a session or sending a prompt. */
     fun prewarm(apiKey: String, provider: Provider, model: String, options: JsonObject?, workdir: String?): Call {
@@ -449,40 +452,40 @@ class AgentApi(private val port: () -> Int) {
 
             override fun onResponse(call: Call, response: Response) {
                 trace?.mark("headers", "status=${response.code}")
-                response.use {
-                    if (!it.isSuccessful) {
-                        val body = runCatching { it.body.string() }.getOrDefault("")
-                        if (!call.isCanceled()) {
-                            Logx.w("api", "chat stream HTTP ${it.code}: ${errorOf(body, it.code).take(140)}")
-                            onError(errorOf(body, it.code), ErrorKind.HTTP)
-                        }
-                        onClosed()
-                        return
-                    }
-                    try {
-                        val reader = it.body.byteStream().bufferedReader()
-                        consumeSseEvents(reader, { call.isCanceled() }) { ev ->
-                            val type = ev["type"]?.jsonPrimitive?.content
-                            if (type in listOf("think", "text") && !ev["delta"]?.jsonPrimitive?.content.isNullOrEmpty()) {
-                                trace?.first("first_delta")
-                                trace?.first(if (type == "think") "first_reasoning" else "first_text")
+                response.header("X-Sachet-Instance")?.let { serverInstanceId = it }
+                try {
+                    response.use {
+                        if (!it.isSuccessful) {
+                            val body = runCatching { it.body.string() }.getOrDefault("")
+                            if (!call.isCanceled()) {
+                                Logx.w("api", "chat stream HTTP ${it.code}: ${errorOf(body, it.code).take(140)}")
+                                onError(errorOf(body, it.code), ErrorKind.HTTP)
                             }
-                            onEvent(ev)
+                            return
                         }
-                    } catch (e: Exception) {
-                        if (!call.isCanceled()) {
-                            Logx.e("api", "chat stream putus saat membaca (${e.javaClass.simpleName}: ${e.message?.take(120)})")
-                            // EOF mid-stream = the server process died (T-ML27
-                            // field: exit 137 while apt-get ran). Give the caller
-                            // the class, not just the empty message.
-                            onError(
-                                if (e.message.isNullOrBlank()) "stream error" else e.message!!,
-                                ErrorKind.EOF,
-                            )
+                        try {
+                            if (it.body.contentType()?.let { type -> type.type == "text" && type.subtype == "event-stream" } != true)
+                                throw SseProtocolException("Expected SSE response")
+                            val reader = it.body.byteStream().bufferedReader()
+                            consumeSseEvents(reader, { call.isCanceled() }) { ev ->
+                                val type = ev["type"]?.jsonPrimitive?.content
+                                if (type in listOf("think", "text") && !ev["delta"]?.jsonPrimitive?.content.isNullOrEmpty()) {
+                                    trace?.first("first_delta")
+                                    trace?.first(if (type == "think") "first_reasoning" else "first_text")
+                                }
+                                onEvent(ev)
+                            }
+                        } catch (e: Exception) {
+                            if (!call.isCanceled()) {
+                                Logx.e("api", "chat stream putus saat membaca (${e.javaClass.simpleName}: ${e.message?.take(120)})")
+                                onError(
+                                    if (e.message.isNullOrBlank()) "stream error" else e.message!!,
+                                    if (e is SseProtocolException) ErrorKind.PROTOCOL else ErrorKind.STREAM,
+                                )
+                            }
                         }
                     }
-                    onClosed()
-                }
+                } finally { onClosed() }
             }
         })
         return call

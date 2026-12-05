@@ -62,6 +62,8 @@ data class Session(
     var revision: Long = 0,
     var agent: String = "build",
     var partialToolResults: List<Msg> = emptyList(),
+    /** A durable marker distinguishes a process death from a finished turn. */
+    var runPending: Boolean = false,
 ) {
     fun wireHistory(): List<Msg> = messages.toList()
 

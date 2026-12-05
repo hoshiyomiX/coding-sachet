@@ -19,6 +19,7 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const INSTANCE_ID = require('crypto').randomUUID();
 const { config, providerById, HOME } = require('./config');
 const { verifyModels } = require('./verify');
 const { runOcChat, prewarmEngine, ocBundleAvailable, engineHealth, parseDualConfig: parseOcDualConfig, _internals: { sanitizeModelSettings } } = require('./oc-bridge');
@@ -359,6 +360,7 @@ async function route(req, res) {
     const engine = await engineHealth();
     return sendJson(res, 200, {
       ok: true, service: 'sachet-agent', version: config.version,
+      instanceId: INSTANCE_ID, pid: process.pid, pendingRuns: engine.pendingRuns || 0,
       node: process.version, workdir: config.workdir,
       engine: config.engine,
       ocBundle: ocBundleAvailable(),
@@ -481,6 +483,7 @@ async function route(req, res) {
       'Cache-Control': 'no-cache',
       Connection: 'keep-alive',
       'X-Accel-Buffering': 'no',
+      'X-Sachet-Instance': INSTANCE_ID,
     });
     res.flushHeaders();
     let actualModel = null;

@@ -11,7 +11,7 @@ import id.codingsachet.mobile.data.ToolCall
 import id.codingsachet.mobile.data.snapshotSession
 import id.codingsachet.mobile.data.upsertEngineMessage
 import id.codingsachet.mobile.api.Provider
-import id.codingsachet.mobile.runtime.RuntimeState
+import id.codingsachet.mobile.api.awaitFreshServer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -22,11 +22,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
@@ -103,7 +101,11 @@ class ChatEngine(val session: Session) {
         session.restorePartial()
     }
 
-    val live = MutableStateFlow<LiveTurn?>(null)
+    val live = MutableStateFlow<LiveTurn?>(if (session.runPending) LiveTurn(
+        busy = false,
+        error = "Giliran sebelumnya terputus saat aplikasi berhenti. Tekan Lanjutkan untuk meneruskan.",
+        canContinue = canContinueFromHistory(session.messages, allowText = true),
+    ) else null)
 
     /** Gateway-reported usage accumulated over this session (T-ML29) —
      *  seeded from the persisted counter so the meter survives restarts. */
@@ -123,11 +125,6 @@ class ChatEngine(val session: Session) {
     // after the first error — the send button then ate the input silently.)
     val busy: Boolean get() = live.value?.busy == true
 
-    // Set as soon as ANY streamed content or persisted message arrives this
-    // turn. A stream that closes without one (server restarted by its
-    // watchdog, connection dropped mid-connect) must surface an error —
-    // silently vanishing reads as "the model never replied".
-    private var receivedAnything = false
     // toolend precedes message, which clears live cards before toolresult arrives.
     private val completedToolStatus = mutableMapOf<String, Boolean>()
 
@@ -136,14 +133,10 @@ class ChatEngine(val session: Session) {
     private var roundsDone = 0
 
     // Set when the server's terminal `done` event arrives (T-ML31 P0-1).
-    // The server ALWAYS emits done before closing on a designed exit —
-    // a stream that FINs cleanly WITHOUT one means the node process was
-    // killed mid-turn (T-ML30 field: proot prints its signal line, exits
-    // 0, the socket closes at an event boundary). finish() must treat
-    // that as a server death, not a "clean finish".
+    // A close without done requires a fresh health probe: transport loss
+    // alone cannot establish whether the backend is still running.
     private var receivedDone = false
-
-    private val json = Json { ignoreUnknownKeys = true }
+    private var streamFailure: Pair<String, AgentApi.ErrorKind>? = null
 
     // T-ML71 (perbaikan permanen, bukan reset manual): watchdog diam SSE.
     // Dulu satu-satunya penyembuh turn macet adalah reset server agent dari
@@ -170,11 +163,11 @@ class ChatEngine(val session: Session) {
             if (!isActive || turnCancelled || retryPending) return@launch
             if (live.value?.busy != true) return@launch
             Logx.e("chat", "TIDAK ADA event ${EVENT_SILENCE_MS / 1000}s — turn dinyatakan macet; batalkan & pulihkan")
-            retryCount++
-            live.value = live.value?.copy(restarting = true, waiting = null, reconnect = null)
-            streamAttempt++
+            // Closing the call first lets the server clean up its run before
+            // onClosed starts recovery. The cancelled attempt cannot overlap
+            // an automatic continuation.
+            streamFailure = "Tidak ada keluaran selama ${EVENT_SILENCE_MS / 1000} detik." to AgentApi.ErrorKind.STREAM
             call?.cancel()
-            recoverOrFail("Turn macet tanpa keluaran (tidak ada event ${EVENT_SILENCE_MS / 1000}s). Cek status server, lalu kirim ulang pesanmu.")
         }
     }
 
@@ -194,10 +187,11 @@ class ChatEngine(val session: Session) {
         completedToolStatus.clear()
         session.messages += Msg(role = "user", content = text.trim())
         session.model = model
+        session.runPending = true
         Graph.chats.autoTitle(session)
         persist()
-        receivedAnything = false
         receivedDone = false
+        streamFailure = null
         roundsDone = 0
         turnStartedAt = System.currentTimeMillis()
         retryCount = 0
@@ -310,7 +304,8 @@ class ChatEngine(val session: Session) {
         val key = cfg.key
         if (key.isBlank()) {
             Logx.w("chat", "kirim diblokir: API key belum diatur")
-            live.value = LiveTurn(busy = false, error = "API key belum diatur (Pengaturan)")
+            live.value = LiveTurn(busy = false, error = "API key belum diatur (Pengaturan)", canContinue = true)
+            persist()
             return
         }
         call = Graph.api.chatStream(
@@ -412,8 +407,8 @@ class ChatEngine(val session: Session) {
                     thinking = "", text = "",
                 )
             }
-            "think" -> { receivedAnything = true; live.value = live.value?.copy(thinking = live.value!!.thinking + ev.str("delta"), waiting = null, reconnect = null, reconnectTo = null); checkpointPartial() }
-            "text" -> { receivedAnything = true; live.value = live.value?.copy(text = live.value!!.text + ev.str("delta"), waiting = null, reconnect = null, reconnectTo = null); checkpointPartial() }
+            "think" -> { live.value = live.value?.copy(thinking = live.value!!.thinking + ev.str("delta"), waiting = null, reconnect = null, reconnectTo = null); checkpointPartial() }
+            "text" -> { live.value = live.value?.copy(text = live.value!!.text + ev.str("delta"), waiting = null, reconnect = null, reconnectTo = null); checkpointPartial() }
             "netretry" -> {
                 // The agent server is retrying the gateway connect with a
                 // fresh budget (cold VPN path) — show it instead of silence.
@@ -429,7 +424,6 @@ class ChatEngine(val session: Session) {
                 live.value = live.value?.copy(waiting = ((ms + 999.0) / 1000.0).toInt().coerceAtLeast(1), reconnect = null)
             }
             "tool" -> {
-                receivedAnything = true
                 val card = ToolCardUi(
                     id = toolIdentity(ev.str("id"), ev.strOrNull("engineMessageId")),
                     name = ev.str("name"),
@@ -446,7 +440,6 @@ class ChatEngine(val session: Session) {
                 checkpointPartial()
             }
             "toolend" -> {
-                receivedAnything = true
                 val id = toolIdentity(ev.str("id"), ev.strOrNull("engineMessageId"))
                 completedToolStatus[id] = ev.boolean("ok")
                 live.value = live.value?.let { l ->
@@ -462,7 +455,6 @@ class ChatEngine(val session: Session) {
                 val m = ev["msg"]?.jsonObject ?: return
                 session.partialAssistant = null
                 session.partialToolResults = emptyList()
-                receivedAnything = true
                 val messageId = m.strOrNull("engineMessageId")
                 val existing = session.messages.indexOfFirst { messageId != null && it.role == "assistant" && it.engineMessageId == messageId }
                 if (existing < 0) roundsDone++
@@ -488,7 +480,6 @@ class ChatEngine(val session: Session) {
             }
             "toolresult" -> {
                 val m = ev["msg"]?.jsonObject ?: return
-                receivedAnything = true
                 val messageId = m.strOrNull("engineMessageId")
                 val callId = m.str("toolCallId")
                 val result = Msg(
@@ -548,29 +539,14 @@ class ChatEngine(val session: Session) {
         }
     }
 
-    /** A stream error arrived. Server-death classes (EOF mid-stream, connect
-     *  refused) get ONE automatic retry after the runtime brings the server
-     * back; everything else surfaces as before. */
-    private suspend fun onStreamError(msg: String, kind: AgentApi.ErrorKind) {
-        // T-ML73: stream error (CONNECT/EOF/HTTP) = jalur ke gateway
-        // terputus → dot merah real-time. Probing periodik yang memulihkan.
-        if (turnCancelled) return
+    /** Record the failure; recovery starts only after the response closes. */
+    private fun onStreamError(msg: String, kind: AgentApi.ErrorKind) {
+        if (turnCancelled || receivedDone || !busy) return
         turnConfig?.let { GatewayStatus.mark(it.provider.id, live = false) }
-        val canRetry = retryCount < 1 &&
-            (kind == AgentApi.ErrorKind.EOF || kind == AgentApi.ErrorKind.CONNECT)
-        if (!canRetry) {
-            val final = if (kind == AgentApi.ErrorKind.EOF) {
-                // The server died mid-turn and the retry budget is spent.
-                "Server agent mati saat memproses (kemungkinan dimatikan sistem). " +
-                    "Tunggu indikator server hijau lalu kirim ulang pesanmu."
-            } else msg
-            live.value = live.value?.copy(error = final, restarting = false)
-            return
+        streamFailure = msg to kind
+        if (kind == AgentApi.ErrorKind.PROTOCOL || kind == AgentApi.ErrorKind.HTTP) {
+            live.value = live.value?.copy(error = msg, restarting = false)
         }
-        retryCount++
-        Logx.w("chat", "stream putus (${kind.name}) — server mati; tunggu pulih lalu lanjut otomatis (percobaan ulang $retryCount/1)")
-        live.value = live.value?.copy(restarting = true, error = null)
-        recoverOrFail("Server agent tidak kembali dalam 90 detik. Cek status server di Pengaturan, lalu kirim ulang pesanmu.")
     }
 
     /** Shared server-death recovery tail (T-ML27 P3; also the T-ML31 P0-1
@@ -580,92 +556,66 @@ class ChatEngine(val session: Session) {
      *  caller has already set restarting=true and incremented retryCount. */
     private suspend fun recoverOrFail(giveUp: String) {
         val recoveringAttempt = streamAttempt
-        retryPending = true
-        val recovered = awaitServerRecovery(recoveringAttempt)
+        val recovered = awaitFreshServer(
+            valid = { !turnCancelled && busy && recoveringAttempt == streamAttempt && !Graph.runtime.userStopped },
+            probe = { Graph.api.probeHealth() },
+        )
         if (recoveringAttempt != streamAttempt || turnCancelled) return
         retryPending = false
-        if (!recovered || live.value == null) {
+        if (recovered == null || live.value == null) {
             preservePartial()
             Logx.e("chat", "server tidak pulih dalam batas waktu — berhenti mencoba ulang")
             live.value = live.value?.copy(
                 busy = false,
                 restarting = false,
                 error = giveUp,
+                canContinue = canContinueFromHistory(session.messages, allowText = true),
             )
             persist()
             onTurnFinished?.invoke()
             return
         }
-        Logx.i("chat", "server pulih — melanjutkan giliran secara otomatis")
+        Logx.i("chat", "probe server pulih instance=${recovered.instanceId} pending=${recovered.pendingRuns} — lanjut otomatis")
         preservePartial()
         live.value = live.value?.copy(restarting = false)
+        streamFailure = null
         startStream(turnConfig?.model ?: session.model)
     }
 
-    /** Wait (bounded) for the runtime to report the agent server healthy.
-     *  90 s (T-ML31 P0-2): a kill during dpkg leaves orphaned apt children
-     *  chewing CPU/IO — the fastest field restart after such a kill took
-     *  ≤44 s, which already overflowed the old 45 s budget. */
-    private suspend fun awaitServerRecovery(expectedAttempt: Long, timeoutMs: Long = 90_000): Boolean {
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < deadline && live.value != null && !turnCancelled && expectedAttempt == streamAttempt) {
-            if (Graph.runtime.state.value is RuntimeState.Running) return true
-            delay(500)
-        }
-        return !turnCancelled && expectedAttempt == streamAttempt && Graph.runtime.state.value is RuntimeState.Running
-    }
-
     private fun finish() {
-        if (turnCancelled) return
+        if (turnCancelled || !busy) return
         watchdog?.cancel()
         if (retryPending) return // a server-death retry is in flight; the turn continues
         val l = live.value ?: return
+        call = null // AgentApi has closed the response before invoking onClosed.
         val durMs = if (turnStartedAt > 0) System.currentTimeMillis() - turnStartedAt else 0
         if (l.error != null) {
             Logx.w("chat", "giliran selesai DGN ERROR setelah ${durMs}ms: ${l.error?.take(140)}")
             live.value = l.copy(busy = false)
-        } else if (!receivedAnything) {
-            if (retryCount < 1) {
-                // The stream closed before a single event arrived while the
-                // server was restarting mid-connect — same recovery path as
-                // an EOF, instead of a dead-end error (T-ML27 P3).
-                retryCount++
-                Logx.w("chat", "stream tertutup tanpa event setelah ${durMs}ms — coba pulihkan otomatis")
-                live.value = l.copy(restarting = true)
-                recoveryJob = scope.launch {
-                    recoverOrFail("Koneksi ke server agent terputus sebelum jawaban diterima — coba kirim ulang pesanmu.")
-                }
-                return
-            }
-            Logx.e("chat", "stream tertutup tanpa satu pun event setelah ${durMs}ms")
-            live.value = l.copy(busy = false, error = "Koneksi ke server agent terputus sebelum jawaban diterima — coba kirim ulang pesanmu.")
-        } else if (!receivedDone && !turnCancelled && retryCount < 1) {
-            // T-ML31 P0-1: clean FIN without the server's done event — on
-            // this localhost hop that is the node-killed signature (T-ML30:
-            // SIGKILL to node alone, proot exits 0, socket FINs at an event
-            // boundary). Take the server-death recovery path instead of a
-            // silent "clean finish" that strands the turn forever.
+        } else if (!receivedDone && retryCount < 1 && !Graph.runtime.userStopped) {
             retryCount++
-            Logx.w("chat", "stream tertutup TANPA event done setelah ${durMs}ms — server mati di tengah giliran; coba pulihkan otomatis")
-            live.value = l.copy(restarting = true)
+            Logx.w("chat", "stream tertutup tanpa done ${durMs}ms kind=${streamFailure?.second ?: "FIN"} — probe sebelum retry $retryCount/1")
+            live.value = l.copy(restarting = true, waiting = null, reconnect = null)
+            retryPending = true
             recoveryJob = scope.launch {
-                recoverOrFail("Server agent mati saat memproses (kemungkinan dimatikan sistem). Tunggu indikator server hijau lalu kirim ulang pesanmu.")
+                recoverOrFail("Koneksi terputus dan server belum siap melanjutkan dalam 90 detik. Periksa server, lalu tekan Lanjutkan.")
             }
             return
-        } else if (!receivedDone && !turnCancelled) {
-            // Retry budget spent on a done-less close — surface the death
-            // instead of faking a clean finish (the T-ML30 stuck shape).
+        } else if (!receivedDone) {
             Logx.e("chat", "stream tertutup tanpa done (percobaan ulang habis) setelah ${durMs}ms")
             live.value = l.copy(
                 busy = false,
-                error = "Server agent mati saat memproses (kemungkinan dimatikan sistem). Tunggu indikator server hijau lalu kirim ulang pesanmu.",
+                restarting = false,
+                error = "Koneksi ke server terputus. Periksa server, lalu tekan Lanjutkan untuk meneruskan.",
             )
         } else {
             Logx.i("chat", "giliran selesai bersih ${durMs}ms (${session.messages.size} pesan tersimpan)")
+            session.runPending = false
             preservePartial()
             live.value = null
         }
-        preservePartial()
+        if (live.value != null) preservePartial()
+        live.value = live.value?.copy(canContinue = canContinueFromHistory(session.messages, allowText = true))
         trace?.mark("finish", "done=$receivedDone error=${live.value?.error != null}")
         onTurnFinished?.invoke()
     }
@@ -684,12 +634,14 @@ class ChatEngine(val session: Session) {
         trace = ChatTrace().also { it.mark("continue") }
         if (!captureTurn(session.model, session.agent)) return false
         completedToolStatus.clear()
-        receivedAnything = false
         receivedDone = false
+        streamFailure = null
         roundsDone = 0
         turnStartedAt = System.currentTimeMillis()
         retryCount = 0
         turnCancelled = false
+        session.runPending = true
+        persist()
         live.value = LiveTurn(model = session.model, modelRole = if (session.agent == "plan") ROLE_ORCHESTRATOR else ROLE_EXECUTOR)
         Logx.i("chat", "lanjutkan run yang terputus session=${session.id} msgs=${session.messages.size}")
         startStream(session.model)
@@ -705,8 +657,26 @@ class ChatEngine(val session: Session) {
         recoveryJob?.cancel()
         retryPending = false
         call?.cancel()
+        call = null
+        session.runPending = false
         preservePartial()
         live.value = null
+        onTurnFinished?.invoke()
+    }
+
+    /** Explicit runtime stop/restart/reset must not launch an automatic retry. */
+    fun interrupt(reason: String) {
+        if (!busy) return
+        watchdog?.cancel()
+        turnCancelled = true
+        streamAttempt++
+        recoveryJob?.cancel()
+        retryPending = false
+        call?.cancel()
+        call = null
+        preservePartial()
+        live.value = LiveTurn(busy = false, error = reason,
+            canContinue = canContinueFromHistory(session.messages, allowText = true))
         onTurnFinished?.invoke()
     }
 
@@ -720,6 +690,7 @@ class ChatEngine(val session: Session) {
     fun dispose() {
         turnCancelled = true
         streamAttempt++
+        recoveryJob?.cancel()
         preservePartial()
         watchdog?.cancel()
         call?.cancel()

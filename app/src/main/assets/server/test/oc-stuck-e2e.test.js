@@ -15,7 +15,7 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 
-function mockServe(handlers, { schema, waitUnavailable = false, onWait, onSwitch, onSchema } = {}) {
+function mockServe(handlers, { schema, waitUnavailable = false, onWait, onSwitch, onSchema, onActive, onMessages, onEvents } = {}) {
   const state = { events: [], listeners: new Set(), sid: null, interrupted: 0 };
   const srv = http.createServer((req, res) => {
     // SSE HARUS di-attach sinkron di level request, BUKAN di dalam
@@ -28,13 +28,21 @@ function mockServe(handlers, { schema, waitUnavailable = false, onWait, onSwitch
       res.write(': hi\n\n');
       state.listeners.add(res);
       res.on('close', () => state.listeners.delete(res));
+      state.subscriptions = (state.subscriptions || 0) + 1;
+      onEvents?.(res, state);
       return;
     }
     let body = '';
     req.on('data', (c) => { body += c; });
     req.on('end', () => {
       const url = req.url;
-      if (url === '/api/session/active') { res.writeHead(200); res.end('{"data":{}}'); return; }
+      if (url === '/api/session/active') {
+        if (onActive) { onActive(req, res, state); return; }
+        res.writeHead(200); res.end('{"data":{}}'); return;
+      }
+      if (req.method === 'GET' && /^\/api\/session\/[^/]+\/message\?/.test(url) && onMessages) {
+        onMessages(new URL(url, 'http://localhost').searchParams, res, state); return;
+      }
       if (url === '/openapi.json') {
         state.schemaRequests = (state.schemaRequests || 0) + 1;
         if (onSchema) { onSchema(req, res); return; }
@@ -111,6 +119,7 @@ async function runChat(port, { messages, executor, agent, version, exercise, for
   process.env.SACHET_OC_STATE_DIR = dir;
   process.env.SACHET_OC_SILENCE_MS = '700';
   process.env.SACHET_OC_TOOL_SILENCE_MS = '1200';
+  process.env.SACHET_OC_FIRST_EVENT_MS = '1800';
   delete require.cache[require.resolve('../oc-bridge')];
   const oc = require('../oc-bridge');
   const { runOcChat } = oc;
@@ -509,7 +518,7 @@ describe('T-ML71 E2E flow', () => {
         emit({ type: 'session.next.step.ended', data: { sessionID: sid, assistantMessageID: 'reply', finish: 'stop' } });
       }, 100);
     }, { waitUnavailable: true, schema: { paths: {
-      '/api/session/active': {},
+      '/api/session/active': { get: {} },
       '/api/session/{sessionID}/agent': { post: {} },
       '/api/session/{sessionID}/wait': {},
       '/api/session/{sessionID}/prompt': { post: { requestBody: { content: {
@@ -866,6 +875,157 @@ describe('T-ML71 E2E flow', () => {
     const { events } = await runChat(port);
     srv.close();
     assert.deepStrictEqual(events.filter((e) => e.type !== 'status').map((e) => e.type), ['model', 'text', 'message', 'done'], 'run pulih via reconnect, tidak gagal');
+  });
+
+  test('tool completion restores the first-token budget for the following model step', async () => {
+    const { srv, port, emit, state } = await mockServe((_, st, res) => {
+      res.end();
+      setTimeout(() => {
+        const data = { sessionID: st.sid, assistantMessageID: 'tool', id: 'call', name: 'bash' };
+        emit({ type: 'session.tool.called', data: { ...data, input: { command: 'true' } } });
+        emit({ type: 'session.tool.success', data: { ...data, content: [{ type: 'text', text: 'ok' }] } });
+        emit({ type: 'session.step.ended', data: { ...data, finish: 'tool-calls' } });
+      }, 30);
+      setTimeout(() => {
+        emit({ type: 'session.step.ended', data: { sessionID: st.sid, assistantMessageID: 'final', text: 'after tool', finish: 'stop' } });
+        emit({ type: 'session.execution.succeeded', data: { sessionID: st.sid } });
+      }, 1100);
+    }, { schema: { paths: { '/api/session/active': { get: {} } } },
+      onActive: (_, res, st) => res.end(JSON.stringify({ data: { [st.sid]: { type: 'running' } } })) });
+    try {
+      const { added, events } = await runChat(port);
+      assert.equal(added.at(-1).content, 'after tool');
+      assert.equal(state.interrupted, 0);
+      assert.equal(events.some((e) => e.type === 'error'), false);
+    } finally { srv.close(); }
+  });
+
+  test('native retry reports waiting and survives the generation silence budget', async () => {
+    const { srv, port, emit, state } = await mockServe((_, st, res) => {
+      res.end();
+      setTimeout(() => emit({ type: 'session.retry.scheduled', data: {
+        sessionID: st.sid, attempt: 2, at: Date.now() + 1000, error: { status: 503 },
+      } }), 30);
+      setTimeout(() => {
+        emit({ type: 'session.step.ended', data: { sessionID: st.sid, assistantMessageID: 'final', text: 'retried', finish: 'stop' } });
+        emit({ type: 'session.execution.succeeded', data: { sessionID: st.sid } });
+      }, 1100);
+    });
+    try {
+      const { events } = await runChat(port);
+      assert.equal(state.interrupted, 0);
+      assert.equal(events.find((e) => e.type === 'netretry').attempt, 2);
+      assert.equal(events.some((e) => e.type === 'error'), false);
+    } finally { srv.close(); }
+  });
+
+  test('lost SSE results are reconciled from durable messages without another prompt or tool execution', async () => {
+    let prompts = 0;
+    const { srv, port, emit, state } = await mockServe((_, st, res) => {
+      prompts++;
+      res.end();
+      setTimeout(() => {
+        emit({ id: 'tool-start', type: 'session.tool.called', data: {
+          sessionID: st.sid, assistantMessageID: 'tool', id: 'call', name: 'bash', input: { command: 'touch result' },
+        } });
+        // The tool and final answer finish during a gap in the event stream.
+        st.messages = [
+          { id: 'idle', type: 'idle', outcome: 'succeeded' },
+          { id: 'final', type: 'assistant', time: { completed: 2 }, finish: 'stop', content: [{ type: 'text', text: 'recovered answer' }] },
+          { id: 'tool', type: 'assistant', time: { completed: 1 }, finish: 'tool-calls', content: [
+            { type: 'reasoning', text: 'saved reasoning' },
+            { type: 'tool', id: 'call', name: 'bash', state: { status: 'completed', input: { command: 'touch result' },
+              content: [{ type: 'text', text: 'created' }], metadata: { exit: 0 } } },
+          ] },
+        ];
+        for (const listener of st.listeners) listener.destroy();
+      }, 40);
+    }, { schema: { paths: {
+      '/api/session/active': { get: {} }, '/api/session/{id}/message': { get: {} },
+    } }, onMessages: (_, res, st) => res.end(JSON.stringify({ data: st.messages || [], cursor: { next: null } })) });
+    try {
+      const { events, added } = await runChat(port);
+      assert.equal(prompts, 1);
+      assert.equal(state.sessions, 1);
+      assert.ok(state.subscriptions >= 2);
+      assert.equal(state.interrupted, 0);
+      assert.equal(events.some((e) => e.type === 'error'), false);
+      assert.equal(events.filter((e) => e.type === 'tool').length, 1);
+      assert.equal(events.filter((e) => e.type === 'toolresult').length, 1);
+      assert.equal(added.at(-1).content, 'recovered answer');
+      assert.equal(added.find((m) => m.role === 'tool').content, 'created');
+      assert.equal(added[0].thinking, 'saved reasoning');
+    } finally { srv.close(); }
+  });
+
+  test('buffered terminal events are drained even when the SSE closes before prompt acknowledgement', async () => {
+    const { srv, port, emit } = await mockServe((_, st, res) => {
+      setTimeout(() => {
+        emit({ type: 'session.step.ended', data: { sessionID: st.sid, assistantMessageID: 'answer', text: 'buffered', finish: 'stop' } });
+        emit({ type: 'session.execution.succeeded', data: { sessionID: st.sid } });
+        for (const listener of st.listeners) listener.end();
+      }, 20);
+      setTimeout(() => res.end(), 120);
+    });
+    try {
+      const { added, events } = await runChat(port);
+      assert.equal(added[0].content, 'buffered');
+      assert.equal(events.some((e) => e.type === 'error'), false);
+    } finally { srv.close(); }
+  });
+
+  test('a terminal after reconnect waits for the missing durable output and deduplicates replayed events', async () => {
+    let prompts = 0;
+    const { srv, port, emit, state } = await mockServe((_, st, res) => {
+      prompts++;
+      res.end();
+      setTimeout(() => {
+        const text = { id: 'delta', type: 'session.text.delta', data: {
+          sessionID: st.sid, assistantMessageID: 'answer', delta: 'partial',
+        } };
+        st.replay = text;
+        emit(text);
+        st.messages = [{ id: 'answer', type: 'assistant', time: { completed: 2 }, finish: 'stop',
+          content: [{ type: 'text', text: 'partial and recovered' }] }];
+        for (const listener of st.listeners) listener.destroy();
+      }, 40);
+    }, { schema: { paths: {
+      '/api/session/active': { get: {} }, '/api/session/{id}/message': { get: {} },
+    } }, onMessages: (_, res, st) => {
+      const snapshot = JSON.stringify({ data: st.messages || [], cursor: { next: null } });
+      setTimeout(() => res.end(snapshot), st.messages ? 160 : 0);
+    }, onEvents: (_, st) => {
+      if (st.subscriptions > 1) setTimeout(() => {
+        emit(st.replay);
+        emit({ type: 'session.execution.succeeded', data: { sessionID: st.sid } });
+      }, 20);
+    } });
+    try {
+      const { events, added } = await runChat(port);
+      assert.equal(prompts, 1);
+      assert.equal(state.sessions, 1);
+      assert.equal(events.filter((e) => e.type === 'text').map((e) => e.delta).join(''), 'partial');
+      assert.equal(added.length, 1);
+      assert.equal(added[0].content, 'partial and recovered');
+      assert.equal(events.some((e) => e.type === 'error'), false);
+      assert.equal(events.at(-1).type, 'done');
+    } finally { srv.close(); }
+  });
+
+  test('exhausted SSE reconnections never replay an admitted prompt without output', async () => {
+    let prompts = 0;
+    const { srv, port, state } = await mockServe((_, st, res) => {
+      prompts++;
+      res.end();
+      for (const listener of st.listeners) listener.end();
+    }, { onEvents: (res) => { if (prompts) res.end(); } });
+    try {
+      const { events } = await runChat(port);
+      assert.equal(prompts, 1, 'missing events do not prove that no tool ran');
+      assert.equal(state.sessions, 1);
+      assert.equal(state.subscriptions, 4);
+      assert.ok(events.some((e) => e.type === 'error' && /stream event/.test(e.message)));
+    } finally { srv.close(); }
   });
 
   // (Audit rancu 2026-11-29, pola hang logcat 144758/151104): orchestrator

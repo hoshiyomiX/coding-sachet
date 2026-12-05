@@ -50,6 +50,7 @@ class RuntimeController(
     val paths: RuntimePaths,
     private val prefs: Prefs,
     private val api: AgentApi,
+    private val onUserStop: (String) -> Unit = {},
 ) {
     companion object {
         // The environment ships inside the APK (assets/env), prepared by CI
@@ -710,9 +711,10 @@ class RuntimeController(
         ContextCompat.startForegroundService(app, Intent(app, ServerService::class.java).setAction(ServerService.ACTION_START))
     }
 
-    fun stopServer() {
+    fun stopServer(reason: String = "Server dihentikan. Tekan Lanjutkan setelah server aktif kembali.") {
         Logx.i("rt", "stop server (diminta UI)")
         userStopped = true
+        onUserStop(reason)
         requestStop()
         app.stopService(Intent(app, ServerService::class.java))
         if (state.value !is RuntimeState.NotInstalled) state.value = RuntimeState.Stopped
@@ -720,7 +722,7 @@ class RuntimeController(
 
     fun restartServer() {
         Logx.i("rt", "restart server (diminta UI)")
-        stopServer()
+        stopServer("Server dimulai ulang. Tekan Lanjutkan setelah server aktif kembali.")
         Thread {
             var waited = 0
             while (waited < 10_000 && (process != null || portBusy())) {
@@ -771,7 +773,7 @@ class RuntimeController(
     }
 
     fun resetRuntime() {
-        stopServer()
+        stopServer("Runtime direset. Siapkan runtime lalu tekan Lanjutkan untuk meneruskan.")
         // Under root mode the guest's files are owned by real root — the
         // app uid cannot delete them, so clean up through su first.
         if (rootMode()) {

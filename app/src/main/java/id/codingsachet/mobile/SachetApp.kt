@@ -31,13 +31,18 @@ object Graph {
         ModelVerify(api) { providerId -> prefs.setStatusJson(providerId, ModelStatus.toJson(providerId)) }
     }
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    val chatRuns = id.codingsachet.mobile.ui.SessionRunManager(
+        create = { session: id.codingsachet.mobile.data.Session -> id.codingsachet.mobile.ui.ChatEngine(session) },
+        dispose = { it.dispose() },
+        interrupt = { engine, reason -> engine.interrupt(reason) },
+    )
 
     fun init(app: Application) {
         prefs = Prefs(app)
         api = AgentApi { prefs.serverPort }
         chats = ChatStore(app)
         val paths = RuntimePaths(app)
-        runtime = RuntimeController(app, paths, prefs, api)
+        runtime = RuntimeController(app, paths, prefs, api, onUserStop = chatRuns::interruptAll)
         // Restore each provider's last live-verification results; the dots
         // render instantly and re-sweep only once they go stale (12 h).
         Providers.ALL.forEach { p -> ModelStatus.fromJson(p.id, prefs.statusJson(p.id)) }
