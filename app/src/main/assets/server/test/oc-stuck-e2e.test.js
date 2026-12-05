@@ -739,9 +739,53 @@ describe('T-ML71 E2E flow', () => {
     const types = events.filter((e) => e.type !== 'status').map((e) => e.type);
     assert.deepStrictEqual(types, ['model', 'think', 'text', 'tool', 'toolend', 'message', 'toolresult', 'text', 'message', 'usage', 'done']);
     assert.deepStrictEqual(events.filter((e) => e.type === 'status').map((e) => e.stage),
-      ['engine', 'session', 'prompt_send', 'waiting']);
+      ['engine', 'session', 'prompt_send', 'waiting', 'waiting_next']);
     assert.strictEqual(added.filter((m) => m.role === 'assistant').length, 2);
     assert.ok(state.interrupted === 0, 'flow normal tidak perlu interrupt');
+  });
+
+  test('slow next step without retry retains its first-output budget', async () => {
+    const { srv, port, emit, state } = await mockServe((_, st, res) => {
+      res.writeHead(200); res.end();
+      const sid = st.requestSid;
+      setTimeout(() => {
+        emit({ type: 'session.text.delta', data: { sessionID: sid, assistantMessageID: 'a', delta: 'awal' } });
+        emit({ type: 'session.step.started', data: { sessionID: sid, assistantMessageID: 'b' } });
+        setTimeout(() => {
+          emit({ type: 'session.text.delta', data: { sessionID: sid, assistantMessageID: 'b', delta: 'lanjutan' } });
+          emit({ type: 'session.step.ended', data: { sessionID: sid, assistantMessageID: 'b', finish: 'stop' } });
+          emit({ type: 'session.execution.succeeded', data: { sessionID: sid } });
+        }, 1000);
+      }, 40);
+    });
+    try {
+      const { events } = await runChat(port);
+      assert.equal(state.interrupted, 0);
+      assert.ok(events.some((e) => e.type === 'text' && e.delta === 'lanjutan'));
+      assert.ok(!events.some((e) => e.type === 'error'));
+    } finally { srv.close(); }
+  });
+
+  test('Stop during scheduled retry cancels without sending another prompt', async () => {
+    let prompts = 0;
+    const { srv, port, emit, state } = await mockServe((_, st, res) => {
+      prompts++;
+      res.writeHead(200); res.end();
+      setTimeout(() => emit({ type: 'session.retry.scheduled', data: {
+        sessionID: st.requestSid, assistantMessageID: 'a', attempt: 1, at: Date.now() + 1000,
+      } }), 40);
+    });
+    try {
+      await runChat(port, { exercise: async ({ run }) => {
+        const controller = new AbortController();
+        await assert.rejects(run({ signal: controller.signal, emit: (e) => {
+          if (e.type === 'status' && e.stage === 'retry_wait') controller.abort();
+        } }), /dibatalkan/);
+      } });
+      assert.equal(prompts, 1);
+      // Cancellation may terminate serve before the best-effort interrupt
+      // reaches its endpoint; the awaited run must reject either way.
+    } finally { srv.close(); }
   });
 
   test('B: sesi sibuk → interrupt self-heal → prompt sukses (tanpa reset server)', async () => {
@@ -829,6 +873,37 @@ describe('T-ML71 E2E flow', () => {
   // raksasa auto-compaction → compaction.ended → diam 60s+ (LLM lambat
   // menghasilkan token pertama) → salah "macet". Budget pasca-compaction
   // kini FIRST_EVENT_MS (default 240s) — compaction menyelamatkan run.
+  test('tool completion then retry beyond streaming silence resumes without duplicate prompt/tool', async () => {
+    let prompts = 0;
+    const { srv, emit, state, port } = await mockServe((_, st, res) => {
+      prompts++;
+      res.writeHead(200); res.end();
+      setTimeout(() => {
+        const data = { sessionID: st.sid, assistantMessageID: 'a1' };
+        emit({ type: 'session.text.delta', data: { ...data, delta: 'working' } });
+        emit({ type: 'session.tool.called', data: { ...data, id: 't', name: 'bash', input: {} } });
+        emit({ type: 'session.tool.success', data: { ...data, id: 't', output: 'ok' } });
+        emit({ type: 'session.step.ended', data: { ...data, finish: 'tool-calls' } });
+        emit({ type: 'session.retry.scheduled', data: { ...data, attempt: 1, at: Date.now() + 900 } });
+        setTimeout(() => {
+          emit({ type: 'session.step.started', data: { ...data, assistantMessageID: 'a2' } });
+          emit({ type: 'session.text.delta', data: { ...data, assistantMessageID: 'a2', delta: 'done' } });
+          emit({ type: 'session.step.ended', data: { ...data, assistantMessageID: 'a2', text: 'done', finish: 'stop' } });
+          emit({ type: 'session.execution.succeeded', data });
+        }, 1200);
+      }, 40);
+    });
+    try {
+      const { events, added } = await runChat(port);
+      assert.equal(prompts, 1);
+      assert.equal(state.interrupted, 0);
+      assert.equal(events.filter(e => e.type === 'tool').length, 1);
+      assert.equal(added.filter(m => m.role === 'tool').length, 1);
+      assert.ok(events.some(e => e.stage === 'retry_wait'));
+      assert.equal(events.some(e => e.type === 'error'), false);
+    } finally { srv.close(); }
+  });
+
   test('E: diam pasca-compaction >SILENCE_MS TIDAK dinyatakan macet (budget FIRST_EVENT_MS)', async () => {
     const { srv, emit, state, port } = await mockServe((_, st, res) => {
       res.writeHead(200); res.end();
@@ -917,6 +992,67 @@ describe('T-ML71 E2E flow', () => {
       assert.equal(events.find((e) => e.type === 'netretry').attempt, 2);
       assert.equal(events.some((e) => e.type === 'error'), false);
     } finally { srv.close(); }
+  });
+
+  test('scheduled retry survives SSE reconnection without another prompt', async () => {
+    let prompts = 0;
+    const { srv, port, emit, state } = await mockServe((_, st, res) => {
+      prompts++;
+      res.end();
+      setTimeout(() => {
+        emit({ type: 'session.retry.scheduled', data: {
+          sessionID: st.sid, assistantMessageID: 'answer', attempt: 1, at: Date.now() + 900,
+        } });
+        setTimeout(() => { for (const listener of st.listeners) listener.end(); }, 40);
+      }, 30);
+      setTimeout(() => {
+        emit({ type: 'session.text.delta', data: { sessionID: st.sid, assistantMessageID: 'answer', delta: 'reconnected retry' } });
+        emit({ type: 'session.step.ended', data: { sessionID: st.sid, assistantMessageID: 'answer', finish: 'stop' } });
+        emit({ type: 'session.execution.succeeded', data: { sessionID: st.sid } });
+      }, 1200);
+    });
+    try {
+      const { events, added } = await runChat(port);
+      assert.equal(prompts, 1);
+      assert.equal(state.sessions, 1);
+      assert.ok(state.subscriptions >= 2);
+      assert.equal(state.interrupted, 0);
+      assert.equal(events.filter((e) => e.stage === 'retry_wait').length, 1);
+      assert.equal(events.some((e) => e.type === 'error'), false);
+      assert.equal(added.at(-1).content, 'reconnected retry');
+      assert.equal(events.at(-1).type, 'done');
+    } finally { srv.close(); }
+  });
+
+  test('session heartbeats after SSE reconnection cannot renew the streaming deadline', async () => {
+    let heartbeat;
+    let prompts = 0;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 10000);
+    const { srv, port, emit, state } = await mockServe((_, st, res) => {
+      prompts++;
+      res.end();
+      setTimeout(() => {
+        emit({ type: 'session.text.delta', data: { sessionID: st.sid, assistantMessageID: 'partial', delta: 'partial' } });
+        setTimeout(() => { for (const listener of st.listeners) listener.end(); }, 40);
+        heartbeat = setInterval(() => emit({ type: 'session.inbox.delivered', data: { sessionID: st.sid } }), 50);
+      }, 30);
+    });
+    try {
+      const events = [];
+      await runChat(port, { exercise: async ({ run }) => {
+        await run({ signal: controller.signal, emit: (e) => events.push(e) });
+      } });
+      assert.equal(prompts, 1);
+      assert.ok(state.subscriptions >= 2);
+      assert.equal(state.interrupted, 1);
+      assert.ok(events.some((e) => e.type === 'error' && /macet|berhenti di tengah/.test(e.message)));
+      assert.equal(events.at(-1).type, 'done');
+    } finally {
+      clearTimeout(timeout);
+      clearInterval(heartbeat);
+      srv.close();
+    }
   });
 
   test('lost SSE results are reconciled from durable messages without another prompt or tool execution', async () => {

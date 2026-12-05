@@ -81,6 +81,12 @@ object LogcatDump {
         val kept = if (trimmed) String(bytes, start, bytes.size - start, Charsets.UTF_8) else String(bytes, Charsets.UTF_8)
         val text = buildString {
             append(buildHeader(context, serverState, command))
+            val traces = id.codingsachet.mobile.api.ChatTrace.snapshot()
+            if (traces.isNotEmpty()) {
+                appendLine("==== trace chat Android (${traces.size} baris terakhir) ====")
+                traces.forEach { appendLine(it) }
+                appendLine("==== akhir trace chat Android ====")
+            }
             if (serverLog.isNotEmpty()) {
                 appendLine("==== log server (panel in-app, ${serverLog.size} baris terakhir — kebal pemangkasan logcat) ====")
                 serverLog.forEach { appendLine(it) }

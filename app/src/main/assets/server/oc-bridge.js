@@ -1,4 +1,5 @@
 'use strict';
+const { RunWait } = require('./run-wait');
 // oc-bridge.js — engine KETIGA: jembatan OpenCode. DUA ENTITAS engine setara
 // (2.4.2 & 1.19.6, dipilih via SACHET_OC_VERSION; biner di
 // assets/opencode/<target>/<versi>/opencode) — lihat detectCaps.
@@ -1247,6 +1248,7 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
     // menerjemahkan ulang event lama saat fase executor mulai.
     let consumed = 0;
     let terminal = null;
+    let lastRunEvent = 'none';
 
     const runPhase = () => new Promise((resolve, reject) => {
       let lastEventTime = performance.now();
@@ -1254,8 +1256,6 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
       let silenceTimer = null;
       let phaseFinished = false;
       let waitingForIdle = false;
-      let phase = 'waiting';
-      let retryDelay = 0;
       let serial = 0;
       let checkedSerial = -1;
       let probing = false;
@@ -1274,9 +1274,7 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
       const timer = setTimeout(() => finishPhase(new Error('timeout menunggu session.execution terminal')), config.requestTimeoutMs * 12);
       cancelPhase = () => finishPhase(new Error('dibatalkan'));
       if (signal && signal.aborted) { cancelPhase(); return; }
-      const budgetForPhase = () => phase === 'tool' ? TOOL_SILENCE_MS :
-        phase === 'retry' ? Math.min(TOOL_SILENCE_MS, FIRST_EVENT_MS + retryDelay) :
-          phase === 'waiting' ? FIRST_EVENT_MS : SILENCE_MS;
+      const wait = new RunWait({ first: FIRST_EVENT_MS, stream: SILENCE_MS, tool: TOOL_SILENCE_MS });
       const probe = async () => {
         if (probing || phaseFinished) return;
         probing = true;
@@ -1317,7 +1315,7 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
             if (complete) recovered = reconcileMessages(items, baselineIDs, tstate);
           }
           if (phaseFinished) return;
-          log.inf('oc', `watchdog sid=${sid} phase=${phase} quietMs=${Math.round(performance.now() - lastEventTime)} healthy=${healthy} active=${running} snapshotComplete=${complete} reconnects=${reconnects}`);
+          log.inf('oc', `watchdog sid=${sid} phase=${wait.phase} quietMs=${Math.round(performance.now() - lastEventTime)} healthy=${healthy} active=${running} snapshotComplete=${complete} reconnects=${reconnects}`);
           if (serial === observedSerial && ((eventTerminal && (!baselineIDs || complete)) ||
               (running === false && ((complete && recovered) || (finalStep && !needsReconcile && !hasOpenTools(tstate)))))) {
             terminal = recovered?.type === 'error' ? recovered : eventTerminal || recovered || { type: 'done' };
@@ -1335,19 +1333,21 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
       const armSilence = () => {
         if (phaseFinished) return;
         if (silenceTimer) clearTimeout(silenceTimer);
-        const budget = budgetForPhase();
-        const next = checkedSerial !== serial && !probing ? Math.min(SILENCE_MS, budget) : budget;
+        // Health probes and stream reconnections preserve RunWait's deadlines;
+        // only phase transitions/progress can renew the remaining budget.
+        const remaining = wait.remaining(hasOpenTools(tstate));
+        const next = checkedSerial !== serial && !probing ? Math.min(SILENCE_MS, remaining) : remaining;
         silenceTimer = setTimeout(async () => {
           if (phaseFinished) return;
           if (stream.isClosed()) { pump(); return; }
           if (probing) { armSilence(); return; }
-          if (checkedSerial !== serial || performance.now() - lastEventTime >= budgetForPhase()) await probe();
+          if (checkedSerial !== serial || wait.remaining(hasOpenTools(tstate)) <= 1) await probe();
           if (phaseFinished) return;
-          if (performance.now() - lastEventTime >= budgetForPhase()) {
-            log.wrn('oc', `run macet sid=${sid} version=${entry.version} phase=${phase} quietMs=${Math.round(performance.now() - lastEventTime)} budgetMs=${budgetForPhase()} last=${lastSessionEvent}`);
+          if (wait.remaining(hasOpenTools(tstate)) <= 1) {
+            log.wrn('oc', `deadline fase ${wait.phase} habis tanpa terminal (sid=${sid} version=${entry.version} last=${lastSessionEvent} lastEventAgoMs=${Math.round(performance.now() - lastEventTime)} openTools=${hasOpenTools(tstate)}) — run dinyatakan macet`);
             finishPhase();
           } else armSilence();
-        }, Math.max(probing ? 100 : 1, next - (performance.now() - lastEventTime)));
+        }, Math.max(probing ? 100 : 1, next));
       };
       const pump = () => {
         if (phaseFinished) return;
@@ -1361,6 +1361,12 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
             lastEventTime = performance.now();
             lastSessionEvent = rec.type;
             serial++;
+            lastRunEvent = rec.type;
+            const progress = wait.event(rec);
+            if (progress) {
+              trace?.mark(progress.stage, progress);
+              if (progress.stage !== 'step_output') emit({ type: 'status', ...progress });
+            }
             if (isTerminalEvent(rec)) {
               eventTerminal = rec.type === 'session.error' || rec.type === 'error' || /failed|interrupted/.test(rec.type)
                 ? { type: 'error', message: terminalError(rec) || 'session error' } : { type: 'done' };
@@ -1370,9 +1376,8 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
               break;
             }
             translate(rec, tstate);
-            phase = runPhaseFor(rec, hasOpenTools(tstate), phase);
             if (rec.type === 'session.retry.scheduled') {
-              retryDelay = retryWaitMs(rec.data);
+              const retryDelay = retryWaitMs(rec.data);
               emit({ type: 'netretry', attempt: rec.data?.attempt || 1, waitMs: retryDelay });
               log.inf('oc', `retry sid=${sid} attempt=${rec.data?.attempt || 1} waitMs=${retryDelay} status=${Number(rec.data?.error?.status) || 'unknown'}`);
             }
@@ -1516,8 +1521,8 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
         emit({
           type: 'error',
           message: produced
-            ? 'run OpenCode berhenti di tengah (tidak ada event terminal) — tekan Lanjutkan untuk meneruskan'
-            : 'run OpenCode macet tanpa keluaran (tidak ada terminal event) — sesi direset, coba lagi',
+            ? `run OpenCode berhenti di tengah (event terakhir: ${lastRunEvent}) — tekan Lanjutkan untuk meneruskan`
+            : `run OpenCode macet tanpa keluaran (event terakhir: ${lastRunEvent}) — sesi direset, coba lagi`,
         });
         emit({ type: 'done' });
         return added;

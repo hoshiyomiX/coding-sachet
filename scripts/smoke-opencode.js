@@ -107,8 +107,10 @@ function assertToolContract(messages, events, id, marker) {
     assertToolContract(added, events, 'smoke-tool', 'SACHET_TOOL_OK');
     assert.equal(events.at(-1).type, 'done');
     trace.summary('done');
+    // Both supported engines announce the initial step, tool completion,
+    // and follow-up step while waiting for model output.
     assert.deepEqual(events.filter((event) => event.type === 'status').map((event) => event.stage),
-      ['engine', 'session', 'prompt_send', 'waiting']);
+      ['engine', 'session', 'prompt_send', 'waiting', 'waiting_next', 'waiting_next', 'waiting_next']);
 
     if (health.version === '2.4.2') {
       const responsesGateway = await startMockGateway([
