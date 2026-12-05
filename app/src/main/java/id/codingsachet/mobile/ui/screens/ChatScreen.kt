@@ -24,7 +24,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -102,7 +101,6 @@ import id.codingsachet.mobile.api.GatewayStatus
 import id.codingsachet.mobile.api.ModelStatus
 import id.codingsachet.mobile.data.Msg
 import id.codingsachet.mobile.data.Session
-import id.codingsachet.mobile.data.ToolCall
 import id.codingsachet.mobile.runtime.RuntimeState
 import id.codingsachet.mobile.ui.ChatEngine
 import id.codingsachet.mobile.ui.FolderIcon
@@ -119,13 +117,11 @@ import id.codingsachet.mobile.ui.formatTokenCount
 import id.codingsachet.mobile.ui.formatIdrAmount
 import id.codingsachet.mobile.ui.projectDir
 import id.codingsachet.mobile.ui.components.Markdownish
-import id.codingsachet.mobile.ui.components.ToolCard
-import id.codingsachet.mobile.ui.components.ToolCardGroup
+import id.codingsachet.mobile.ui.components.ToolCards
 import id.codingsachet.mobile.ui.sachetSuccess
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
@@ -135,8 +131,6 @@ import kotlinx.serialization.json.longOrNull
 import android.widget.Toast
 import id.codingsachet.mobile.ui.ChatIntent
 import id.codingsachet.mobile.ui.CopyIcon
-
-private val PrettyJson = Json { prettyPrint = true }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
@@ -285,11 +279,10 @@ fun ChatScreen(
         }?.toSet() ?: emptySet()
     } else emptySet()
 
-    // T-ML58 #2: history dipangkas jadi entri render — barisan pesan
-    // assistant bertool TANPA teks (putaran-putaran murni tool engine Pi)
-    // diringkas jadi satu grup; pesan bertext/user tampil apa adanya.
-    val entries = remember(current?.id, current?.revision, msgs.size, busyNow) {
-        buildChatEntries(msgs, toolResults, activeCallIds)
+    // Build one presentation for history and streaming so a tool-only sequence
+    // stays together when individual rounds are persisted.
+    val entries = remember(current?.id, current?.revision, msgs.size, live) {
+        buildChatEntries(msgs, toolResults, activeCallIds, live)
     }
 
     val listState = rememberLazyListState()
@@ -696,12 +689,11 @@ fun ChatScreen(
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 20.dp),
                         verticalArrangement = Arrangement.spacedBy(18.dp),
                     ) {
-                        itemsIndexed(entries, key = { index, _ -> "${current?.id}:$index" }) { _, entry ->
+                        items(entries, key = { "${current?.id}:${it.key}" }) { entry ->
                             when (entry) {
                                 is ChatEntry.Single -> MessageBubble(
                                     entry.m,
-                                    toolResults,
-                                    activeCallIds,
+                                    entry.cards,
                                     onCopy = {
                                         // T-ML65 #1: user text or the
                                         // assistant's text (tool cards are
@@ -718,13 +710,14 @@ fun ChatScreen(
                                         }
                                     } else null,
                                 )
-                                is ChatEntry.Group -> ToolCardGroup(
-                                    entry.cards,
-                                    String.format(s.toolGroupFmt, entry.cards.size),
+                                is ChatEntry.Group -> ToolCards(entry.cards)
+                                is ChatEntry.Live -> LiveBubble(
+                                    entry.turn,
+                                    showCards = entry.showCards,
+                                    onResume = { engine?.continueRun() },
                                 )
                             }
                         }
-                        live?.let { l -> item(key = "${current?.id}:live") { LiveBubble(l, onResume = { engine?.continueRun() }) } }
                         // T-ML68 #2: baris lanjut PERMANEN — turun dari history
                         // yang dipersist (bukan live turn), jadi tetap ada
                         // setelah restart app / ganti sesi balik lagi. Muncul
@@ -955,12 +948,10 @@ private fun QuotaChip(state: QuotaState, onRefresh: () -> Unit) {
 @Composable
 private fun MessageBubble(
     m: Msg,
-    toolResults: Map<String, Msg>,
-    activeCallIds: Set<String> = emptySet(),
+    cards: List<ToolCardUi>,
     onCopy: (() -> Unit)? = null,
     onEdit: (() -> Unit)? = null,
 ) {
-    val s = LocalStrings.current
     when (m.role) {
         "user" -> {
             // T-ML66: long-press menu retired — Salin / Edit sit as compact
@@ -993,20 +984,7 @@ private fun MessageBubble(
                     Markdownish(m.content)
                     MessageActionRow(onCopy = onCopy, onEdit = null)
                 }
-                m.toolCalls?.let { calls ->
-                    if (calls.size >= 3) {
-                        // T-ML58 #2: satu putaran dengan banyak panggilan →
-                        // satu grup (mis. batch eksplorasi satu balasan).
-                        ToolCardGroup(
-                            calls.map { call -> cardFor(call, toolResults, activeCallIds) },
-                            String.format(s.toolGroupFmt, calls.size),
-                        )
-                    } else {
-                        calls.forEach { call ->
-                            ToolCard(cardFor(call, toolResults, activeCallIds))
-                        }
-                    }
-                }
+                ToolCards(cards)
             }
         }
         // "tool" results are rendered inside their cards
@@ -1083,80 +1061,9 @@ internal fun buildTranscript(
         (if (m.role == "user") userLabel else assistantLabel) + ":\n" + m.content.trim()
     }
 
-private fun prettyArgs(args: JsonElement): String =
-    runCatching { PrettyJson.encodeToString(JsonElement.serializer(), args) }.getOrDefault(args.toString())
-
-private fun resultOk(m: Msg): Boolean? {
-    m.toolOk?.let { return it }
-    val first = m.content.lineSequence().firstOrNull() ?: return null
-    val exit = Regex("^exit=(-?\\d+)(\\D|$)").find(first)?.groupValues?.get(1)?.toIntOrNull()
-    return exit?.let { it == 0 }
-}
-
-/** Kartu UI untuk satu panggilan tool tersimpan (dipakai MessageBubble dan
- *  grup entri history). */
-private fun cardFor(call: ToolCall, toolResults: Map<String, Msg>, activeCallIds: Set<String>): ToolCardUi {
-    val key = id.codingsachet.mobile.ui.toolIdentity(call.id, call.engineMessageId)
-    val result = toolResults[key]
-    return ToolCardUi(
-        id = key,
-        name = call.name,
-        args = prettyArgs(call.args),
-        output = result?.content,
-        ok = result?.let { resultOk(it) },
-        interrupted = result == null && key !in activeCallIds,
-        metadata = result?.toolMetadata,
-        data = result?.toolData,
-    )
-}
-
-/** Satu entri render kolom chat (T-ML58 #2). [Group] menampung barisan
- *  putaran tool tanpa teks — dipangkas jadi satu baris grup. */
-sealed interface ChatEntry {
-    data class Single(val m: Msg) : ChatEntry
-    data class Group(val cards: List<ToolCardUi>, val msgs: List<Msg>) : ChatEntry
-}
-
-/**
- * T-ML58 #2 (murni, teruji JVM): pangkas history jadi entri render.
- * Barisan pesan assistant yang HANYA memanggil tool (tanpa teks — bentuk
- * khas engine Pi: satu tool per putaran, puluhan putaran) diringkas jadi
- * SATU [ChatEntry.Group]; pesan berikutnya yang bertext / dari user
- * memutus barisan. Pesan hasil tool (role "tool") tidak pernah memutus
- * barisan — mereka dirender di dalam kartu panggilnya.
- */
-internal fun buildChatEntries(
-    msgs: List<Msg>,
-    toolResults: Map<String, Msg> = emptyMap(),
-    activeCallIds: Set<String> = emptySet(),
-): List<ChatEntry> {
-    val out = ArrayList<ChatEntry>(msgs.size)
-    var pending = ArrayList<Msg>()
-    fun flush() {
-        val cards = pending.flatMap { it.toolCalls.orEmpty() }.map { cardFor(it, toolResults, activeCallIds) }
-        if (pending.size >= 2 && cards.size >= 2) {
-            out += ChatEntry.Group(cards, pending)
-        } else {
-            pending.forEach { out += ChatEntry.Single(it) }
-        }
-        pending = ArrayList()
-    }
-    for (m in msgs) {
-        when {
-            // Hasil tool menyusul assistant-nya — tidak memutus barisan
-            // (kartunya dirender dalam grup yang sama).
-            m.role == "tool" -> if (pending.isNotEmpty()) pending += m else out += ChatEntry.Single(m)
-            m.role == "assistant" && !m.toolCalls.isNullOrEmpty() && m.content.isBlank() -> pending += m
-            else -> { flush(); out += ChatEntry.Single(m) }
-        }
-    }
-    flush()
-    return out
-}
-
 /** The in-flight turn rendered below the history. */
 @Composable
-private fun LiveBubble(l: LiveTurn, onResume: () -> Unit = {}) {
+private fun LiveBubble(l: LiveTurn, showCards: Boolean = true, onResume: () -> Unit = {}) {
     val s = LocalStrings.current
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         // T-ML69 #1: chip model yang sedang menulis stream ini — berganti
@@ -1209,15 +1116,7 @@ private fun LiveBubble(l: LiveTurn, onResume: () -> Unit = {}) {
         if (l.text.isNotBlank()) {
             Markdownish(l.text)
         }
-        // T-ML58 #2: kartu putaran BERJALAN — yang sudah selesai dalam
-        // giliran ini diringkas; 2 kartu terakhir tetap tampil (yang sedang
-        // dieksekusi + konteks terdekatnya).
-        val tailCount = if (l.cards.size >= 5) 2 else l.cards.size
-        val older = l.cards.dropLast(tailCount)
-        if (older.isNotEmpty()) {
-            ToolCardGroup(older, String.format(s.toolGroupPriorFmt, older.size))
-        }
-        l.cards.takeLast(tailCount).forEach { ToolCard(it) }
+        if (showCards) ToolCards(l.cards)
         if (l.error != null) {
             Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.errorContainer) {
                 Column(Modifier.padding(10.dp)) {

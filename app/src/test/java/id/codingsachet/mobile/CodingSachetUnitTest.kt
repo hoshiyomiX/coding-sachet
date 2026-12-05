@@ -1026,9 +1026,9 @@ class CodingSachetUnitTest {
     }
 
     @Test
-    fun chatEntriesKeepTextRoundsAndSingleToolsIndividual() {
-        // Putaran bertext (narasi model) dan putaran tool tunggal tetap
-        // tampil apa adanya — grup hanya untuk BARISAN putaran tool.
+    fun chatEntriesKeepTextRoundsAndInlineToolsTogether() {
+        // Narasi assistant tetap bersama kartunya. Hasil tool mengisi
+        // kartu yang sama tanpa membuat baris percakapan kosong.
         val msgs = listOf(
             Msg(role = "user", content = "cek"),
             Msg(
@@ -1039,7 +1039,7 @@ class CodingSachetUnitTest {
             Msg(role = "assistant", content = "Hasilnya oke."),
         )
         val entries = buildChatEntries(msgs)
-        assertEquals(4, entries.size)
+        assertEquals(3, entries.size)
         assertTrue(entries.all { it is ChatEntry.Single })
     }
 

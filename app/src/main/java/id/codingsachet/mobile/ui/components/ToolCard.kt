@@ -20,8 +20,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -38,8 +40,6 @@ import id.codingsachet.mobile.ui.LocalStrings
 import id.codingsachet.mobile.ui.ToolCardUi
 import id.codingsachet.mobile.ui.sachetSuccess
 import id.codingsachet.mobile.Graph
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 
@@ -60,57 +60,6 @@ internal fun toolGlyph(name: String): Pair<String, Color> {
     }
 }
 
-internal fun toolLabel(name: String, s: id.codingsachet.mobile.ui.SachetStrings): String = when (toolKind(name)) {
-    "bash" -> s.toolBash
-    "read_file", "read" -> s.toolRead
-    "write_file", "write" -> s.toolWrite
-    "edit" -> s.toolEdit
-    "list_dir" -> s.toolList
-    "todowrite" -> s.toolTodo
-    "grep" -> s.toolGrep
-    "glob" -> s.toolGlob
-    "" -> s.toolUnknown
-    else -> name
-}
-
-/** One line summary of the tool call shown when collapsed. */
-internal fun toolKind(name: String): String = when (name.lowercase()) {
-    "shell", "terminal", "run_shell", "bash" -> "bash"
-    "read", "read_file", "read_lines" -> "read"
-    "write", "write_file" -> "write"
-    "list", "ls", "list_dir" -> "list_dir"
-    else -> name.lowercase()
-}
-
-internal fun summarize(card: ToolCardUi): String = when (toolKind(card.name)) {
-    "bash" -> firstJsonField(card.args, "command") ?: card.args.lineSequence().firstOrNull() ?: ""
-    "read", "write", "edit" -> fileSummary(card)
-    "glob", "grep" -> searchSummary(card)
-    "list_dir" -> firstJsonField(card.args, "path") ?: ""
-    "todowrite" -> firstJsonField(card.args, "todos")?.take(40) ?: ""
-    else -> card.args.take(60)
-}.take(72)
-
-internal fun searchSummary(card: ToolCardUi): String = listOfNotNull(
-    firstJsonField(card.args, "pattern") ?: firstJsonField(card.args, "query"),
-    firstJsonField(card.args, "path")?.let { "path=$it" },
-    firstJsonField(card.args, "include")?.let { "include=$it" },
-).joinToString(" · ")
-
-internal fun fileSummary(card: ToolCardUi): String {
-    val path = firstJsonField(card.args, "filePath") ?: firstJsonField(card.args, "path")
-        ?: firstJsonField(card.args, "file_path") ?: ""
-    val start = firstJsonField(card.args, "offset") ?: firstJsonField(card.args, "from")
-    val count = firstJsonField(card.args, "limit") ?: firstJsonField(card.args, "count")
-    // Preserve the engine's argument units rather than guessing line conventions.
-    return listOfNotNull(path.takeIf { it.isNotBlank() }, start?.let { "offset=$it" }, count?.let { "limit=$it" }).joinToString(" · ")
-}
-
-internal fun firstJsonField(json: String, field: String): String? = runCatching {
-    val value = (Json.parseToJsonElement(json) as? JsonObject)?.get(field)
-    if (value is JsonPrimitive) value.contentOrNull else value?.toString()
-}.getOrNull()
-
 /** Status color for one call (2-warna kebijakan + netral proses):
  *  running/interrupted = muted onSurfaceVariant (bukan aksen ketiga),
  *  done = success, failed = error. */
@@ -121,17 +70,13 @@ private fun statusColor(ok: Boolean?): Color = when (ok) {
     false -> MaterialTheme.colorScheme.error
 }
 
+/** The same threshold applies to persisted, inline and streaming calls. */
 @Composable
-private fun statusText(card: ToolCardUi): String {
-    val s = LocalStrings.current
-    return when (card.ok) {
-        null -> when {
-            card.output != null -> if (Graph.prefs.lang == "en") "Result received" else "Hasil diterima"
-            card.interrupted -> s.toolInterrupted
-            else -> s.toolRunning
-        }
-        true -> s.toolDone
-        false -> s.toolFailed
+fun ToolCards(cards: List<ToolCardUi>) {
+    when (cards.size) {
+        0 -> Unit
+        1 -> ToolCard(cards.single())
+        else -> ToolCardGroup(cards, String.format(LocalStrings.current.toolGroupFmt, cards.size))
     }
 }
 
@@ -177,7 +122,7 @@ fun ToolCard(card: ToolCardUi) {
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            Text(statusText(card), style = MaterialTheme.typography.labelSmall,
+            Text(statusLabel(toolStatus(card), s), style = MaterialTheme.typography.labelSmall,
                 color = statusColor(card.ok), maxLines = 1)
             Icon(
                 if (open) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
@@ -244,7 +189,7 @@ fun ToolCard(card: ToolCardUi) {
 @Composable
 fun ToolCardGroup(cards: List<ToolCardUi>, title: String) {
     val s = LocalStrings.current
-    var open by remember(cards.firstOrNull()?.id) { mutableStateOf(false) }
+    var open by rememberSaveable(cards.firstOrNull()?.id) { mutableStateOf(false) }
 
     Surface(
         shape = RoundedCornerShape(10.dp),
@@ -262,32 +207,28 @@ fun ToolCardGroup(cards: List<ToolCardUi>, title: String) {
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                // Rincian jenis tool, mis. "Terminal ×3 · Baca file ×2".
-                val breakdown = cards.groupingBy { it.name }.eachCount()
-                    .entries.sortedByDescending { it.value }
-                    .joinToString(" · ") { (n, c) -> "${toolLabel(n, s)} ×$c" }
-                Text(
-                    if (breakdown.isBlank()) title else "$title · $breakdown",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                // Status ringkas grup: ada gagal → gagal; ada yang masih
-                // berjalan → berjalan; ada terputus (run mati) → terputus.
-                val running = cards.count { it.ok == null && it.output == null && !it.interrupted }
-                val failed = cards.count { it.ok == false }
-                val interrupted = cards.count { it.interrupted }
-                val (status, color) = when {
-                    failed > 0 -> s.toolFailed to MaterialTheme.colorScheme.error
-                    running > 0 -> s.toolRunning to MaterialTheme.colorScheme.onSurfaceVariant
-                    interrupted > 0 -> s.toolInterrupted to MaterialTheme.colorScheme.onSurfaceVariant
-                    cards.any { it.ok == null } ->
-                        (if (Graph.prefs.lang == "en") "Results" else "Hasil") to MaterialTheme.colorScheme.onSurfaceVariant
-                    else -> s.toolDone to sachetSuccess()
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    val breakdown = toolGroupBreakdown(cards, s)
+                    Text(
+                        if (breakdown.isBlank()) title else "$title · $breakdown",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    val color = when {
+                        cards.any { toolStatus(it) == ToolStatus.Failed } -> MaterialTheme.colorScheme.error
+                        cards.all { toolStatus(it) == ToolStatus.Done } -> sachetSuccess()
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                    // Keep mixed states visible, including failures while another call runs.
+                    Text(toolGroupStatusText(cards, s), style = MaterialTheme.typography.labelSmall, color = color)
+                    toolGroupActiveText(cards, s)?.let { active ->
+                        Text(active, style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
                 }
-                Text(status, style = MaterialTheme.typography.labelSmall, color = color, maxLines = 1)
                 Icon(
                     if (open) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
                     contentDescription = null,
@@ -295,7 +236,7 @@ fun ToolCardGroup(cards: List<ToolCardUi>, title: String) {
                     modifier = Modifier.size(16.dp),
                 )
             }
-            if (open) cards.forEach { ToolCard(it) }
+            if (open) cards.forEach { card -> key(card.id) { ToolCard(card) } }
         }
     }
 }
