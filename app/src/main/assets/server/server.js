@@ -517,7 +517,7 @@ async function route(req, res) {
       });
       chatTurns = added.filter((m) => m.role === 'assistant').length;
       trace.mark('terminal', { selectedModel: actualModel, requestedModel: body.model, turns: chatTurns, added: added.length });
-      log.inf('srv', `chat selesai ${providerId} ${actualModel || '(belum dipilih)'} engine=oc turns=${chatTurns} msgs+${added.length} ${Date.now() - chatT0}ms`);
+      log.inf('srv', `chat berakhir outcome=${outcome} ${providerId} ${actualModel || '(belum dipilih)'} engine=oc turns=${chatTurns} msgs+${added.length} ${Date.now() - chatT0}ms`);
     } catch (e) {
       outcome = abort.signal.aborted ? 'cancelled' : 'error';
       // A user stop (stop button / screen close) aborts the run — that is a

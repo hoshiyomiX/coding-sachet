@@ -1,4 +1,5 @@
 'use strict';
+const { RunWait } = require('./run-wait');
 // oc-bridge.js — engine KETIGA: jembatan OpenCode. DUA ENTITAS engine setara
 // (2.4.2 & 1.19.6, dipilih via SACHET_OC_VERSION; biner di
 // assets/opencode/<target>/<versi>/opencode) — lihat detectCaps.
@@ -1155,6 +1156,7 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
     // menerjemahkan ulang event lama saat fase executor mulai.
     let consumed = 0;
     let terminal = null;
+    let lastRunEvent = 'none';
 
     // Satu fase = satu prompt + pompa event sampai terminal run (natural).
     // T-ML71: `openTools` = tool call yang belum punya hasil — selama itu
@@ -1178,26 +1180,13 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
         reject(new Error('dibatalkan'));
       };
       if (signal && signal.aborted) { cancelPhase(); return; }
-      let postCompaction = false; // compaction terlihat → diam panjang yang SAH (bukti v2.4.2)
-      let firstEvent = true; // belum ada event baru fase ini → budget first-token panjang
+      const wait = new RunWait({ first: FIRST_EVENT_MS, stream: SILENCE_MS, tool: TOOL_SILENCE_MS });
       const armSilence = (openTools) => {
         if (silenceTimer) clearTimeout(silenceTimer);
-        const budget = silenceBudget(firstEvent, openTools, postCompaction);
         silenceTimer = setTimeout(() => {
           if (!terminal) {
-            // T-ML79 (bukti logcat-083629): event run-aktivitas
-            // (inbox/form/project/usage/compaction) tidak mengubah
-            // akumulator translate → dulu tidak menggeser lastEventTime;
-            // form permission menunggu jawaban user + heartbeat event
-            // sesi membuat diam TIMER-DEAD dianggap macet → interrupt
-            // zombie salah mengirim + run "macet tanpa keluaran".
-            // Aktivitas APAPUN milik run ini (st.activityAt, disetel
-            // translate untuk semua event sesi) menggeser lastEventTime.
-            if (tstate.activityAt && tstate.activityAt > lastEventTime) {
-              lastEventTime = tstate.activityAt;
-              armSilence(openTools);
-              return;
-            }
+            // Only RunWait phase/progress deadlines control silence. Session
+            // heartbeats can update diagnostics, but cannot renew a deadline.
             // Putus-awal SSE (idle close v2.4.2) sering terjadi TANPA event
             // apa pun → silence menyala dulu. Cek reconnect SEBELUM
             // menyatakan macet: koneksi mati tanpa data + run menggantung =
@@ -1208,12 +1197,12 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
               pump(); // pompa ulang dengan stream baru
               return;
             }
-            log.wrn('oc', `diam ${Math.round(performance.now() - lastEventTime)}ms > ${Math.round(budget / 1000)}s tanpa terminal (version=${entry.version} last=${lastSessionEvent} firstEvent=${firstEvent} openTools=${openTools}${postCompaction ? ', pasca-compaction' : ''}) — run dinyatakan macet`);
+            log.wrn('oc', `deadline fase ${wait.phase} habis tanpa terminal (version=${entry.version} last=${lastSessionEvent} lastEventAgoMs=${Math.round(performance.now() - lastEventTime)} openTools=${openTools}) — run dinyatakan macet`);
             clearTimeout(timer);
             silenceTimer = null;
             resolve();
           }
-        }, Math.max(1, budget - (performance.now() - lastEventTime)));
+        }, wait.remaining(openTools));
       };
       const pump = () => {
         if (phaseFinished) return;
@@ -1248,7 +1237,12 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
             trace?.first('first_session_event', { eventType: rec.type });
             lastEventTime = performance.now();
             lastSessionEvent = rec.type;
-            if (isGenerationProgress(rec)) firstEvent = false;
+            lastRunEvent = rec.type;
+            const progress = wait.event(rec);
+            if (progress) {
+              trace?.mark(progress.stage, progress);
+              if (progress.stage !== 'step_output') emit({ type: 'status', ...progress });
+            }
             if (isTerminalEvent(rec)) {
               if (rec.type === 'session.error' || rec.type === 'error' || /failed|interrupted/.test(rec.type)) {
                 terminal = { type: 'error', message: terminalError(rec) || 'session error' };
@@ -1264,7 +1258,6 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
               // FIRST_EVENT_MS berlaku sampai event aktif berikutnya,
               // JANGAN biarkan budget 60s menyatakan macet dan memotong
               // jawaban setengah jadi.
-              postCompaction = true;
               continue; // compaction bukan event translate
             }
             translate(rec, tstate);
@@ -1397,8 +1390,8 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
         emit({
           type: 'error',
           message: produced
-            ? 'run OpenCode berhenti di tengah (tidak ada event terminal) — tekan Lanjutkan untuk meneruskan'
-            : 'run OpenCode macet tanpa keluaran (tidak ada terminal event) — sesi direset, coba lagi',
+            ? `run OpenCode berhenti di tengah (event terakhir: ${lastRunEvent}) — tekan Lanjutkan untuk meneruskan`
+            : `run OpenCode macet tanpa keluaran (event terakhir: ${lastRunEvent}) — sesi direset, coba lagi`,
         });
         emit({ type: 'done' });
         return added;

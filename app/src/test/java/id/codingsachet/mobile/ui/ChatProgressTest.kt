@@ -12,6 +12,8 @@ class ChatProgressTest {
             assertTrue(countsAsChatActivity(it))
         }
         assertEquals("Menunggu jawaban…", chatProgressLabel("waiting"))
+        assertEquals("Menunggu jawaban lanjutan…", chatProgressLabel("waiting_next"))
+        assertEquals("Mencoba lagi…", chatProgressLabel("retry_wait"))
         assertNull(chatProgressLabel("unknown"))
     }
 }
