@@ -10,7 +10,7 @@ fun chatProgressLabel(stage: String?): String? = when (stage) {
     "session" -> "Menyiapkan percakapan…"
     "prompt_send" -> "Mengirim pesan…"
     "waiting" -> "Menunggu jawaban…"
-    "waiting_next" -> "Menunggu langkah berikutnya…"
-    "retry_wait" -> "Menunggu asisten mencoba lagi…"
+    "waiting_next" -> "Menunggu jawaban lanjutan…"
+    "retry_wait" -> "Mencoba lagi…"
     else -> null
 }
