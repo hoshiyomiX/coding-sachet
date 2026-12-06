@@ -4,6 +4,28 @@ const assert = require('node:assert/strict');
 const log = require('../log');
 const { createTrace } = require('../latency');
 
+test('arrival and forwarding before ack retain separate marks; missing ack stays unknown', () => {
+  const rows = [];
+  const previous = log.inf;
+  log.inf = (module, json) => { if (module === 'latency') rows.push(JSON.parse(json)); };
+  try {
+    const trace = createTrace('turn-before-ack', 'attempt-1');
+    trace.first('first_output');
+    trace.first('first_text');
+    trace.first('first_text_forwarded');
+    trace.summary('error');
+    const missing = rows.at(-1);
+    assert.equal(missing.outputBeforeAck, null);
+    assert.equal(missing.promptAckMs, null);
+    assert.equal(missing.outcome, 'error');
+    assert.ok(missing.engineToFirstTextForwardMs >= 0);
+    trace.mark('prompt_ack');
+    trace.summary('done');
+    assert.equal(rows.at(-1).outputBeforeAck, true);
+    assert.equal(rows.at(-1).opaqueEngineWaitMs, 0);
+  } finally { log.inf = previous; }
+});
+
 test('trace correlates attempts, preserves first observation, and leaves upstream timings unknown', async () => {
   const rows = [];
   const previous = log.inf;

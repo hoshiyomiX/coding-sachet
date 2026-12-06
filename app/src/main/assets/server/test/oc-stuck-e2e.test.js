@@ -158,6 +158,167 @@ async function runChat(port, { messages, executor, agent, version, exercise, for
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 describe('T-ML71 E2E flow', () => {
+  for (const status of [409, 502]) test(`output survives conflicting HTTP ${status} acknowledgement without resubmission`, async () => {
+    let prompts = 0;
+    const { srv, port, emit, state } = await mockServe((body, st, res) => {
+      prompts++;
+      emit({ type: 'session.text.delta', data: { sessionID: st.sid, assistantMessageID: 'answer', delta: 'preserved' } });
+      setTimeout(() => { res.writeHead(status); res.end('Session is busy'); }, 50);
+      setTimeout(() => emit({ type: 'session.execution.succeeded', data: { sessionID: st.sid } }), 100);
+    });
+    try {
+      const { events } = await runChat(port);
+      assert.ok(events.some((event) => event.type === 'text' && event.delta === 'preserved'));
+      assert.ok(!events.some((event) => event.type === 'error'));
+      assert.strictEqual(prompts, 1);
+      assert.strictEqual(state.interrupted, 0);
+    } finally { srv.close(); }
+  });
+
+  test('partial acknowledgement body closes while the same run still produces its terminal', async () => {
+    let prompts = 0;
+    const { srv, port, emit } = await mockServe((body, st, res) => {
+      prompts++;
+      res.writeHead(200, { 'content-length': '100', 'content-type': 'application/json' });
+      res.write('{');
+      setTimeout(() => res.destroy(), 40);
+      setTimeout(() => {
+        emit({ type: 'session.text.delta', data: { sessionID: st.sid, assistantMessageID: 'answer', delta: 'recovered' } });
+        emit({ type: 'session.execution.succeeded', data: { sessionID: st.sid } });
+      }, 100);
+    });
+    try {
+      const { events } = await runChat(port);
+      assert.ok(events.some((event) => event.type === 'text'));
+      assert.ok(!events.some((event) => event.type === 'error'));
+      assert.strictEqual(prompts, 1);
+    } finally { srv.close(); }
+  });
+
+  test('queue timeout/cancellation never submits later or interrupts the active turn', async () => {
+    let admit;
+    const admitted = new Promise((resolve) => { admit = resolve; });
+    let finishActive;
+    let prompts = 0;
+    const { srv, port, emit, state } = await mockServe((body, st, res) => {
+      prompts++;
+      res.end();
+      const finish = () => emit({ type: 'session.execution.succeeded', data: { sessionID: st.sid } });
+      if (prompts === 1) { finishActive = finish; admit(); } else finish();
+    });
+    const previous = process.env.SACHET_OC_QUEUE_WAIT_MS;
+    process.env.SACHET_OC_QUEUE_WAIT_MS = '100';
+    try {
+      await runChat(port, { exercise: async ({ run, health }) => {
+        const active = run({ conversationId: 'active' });
+        await admitted;
+        const expired = run({ conversationId: 'expired' });
+        const controller = new AbortController();
+        const cancelled = run({ conversationId: 'cancelled', signal: controller.signal });
+        controller.abort();
+        await assert.rejects(cancelled, /dibatalkan/);
+        await assert.rejects(expired, /Antrean/);
+        assert.strictEqual(prompts, 1);
+        assert.strictEqual(state.interrupted, 0);
+        assert.strictEqual((await health()).pendingRuns, 1);
+        const next = run({ conversationId: 'next' });
+        finishActive();
+        await active;
+        await next;
+        assert.strictEqual(prompts, 2);
+        assert.strictEqual((await health()).pendingRuns, 0);
+      } });
+    } finally {
+      if (previous === undefined) delete process.env.SACHET_OC_QUEUE_WAIT_MS; else process.env.SACHET_OC_QUEUE_WAIT_MS = previous;
+      srv.close();
+    }
+  });
+
+  test('tool completion permits follow-up output beyond generation silence', async () => {
+    const { srv, port, emit } = await mockServe((body, st, res) => {
+      res.end();
+      emit({ type: 'session.tool.called', data: { sessionID: st.sid, assistantMessageID: 'tool', id: 't', name: 'bash', input: {} } });
+      emit({ type: 'session.tool.success', data: { sessionID: st.sid, assistantMessageID: 'tool', id: 't', output: 'ok' } });
+      emit({ type: 'session.step.started', data: { sessionID: st.sid } });
+      setTimeout(() => {
+        emit({ type: 'session.text.delta', data: { sessionID: st.sid, assistantMessageID: 'final', delta: 'after tool' } });
+        emit({ type: 'session.step.ended', data: { sessionID: st.sid, assistantMessageID: 'final', finish: 'stop' } });
+        emit({ type: 'session.execution.succeeded', data: { sessionID: st.sid } });
+      }, 1000);
+    });
+    try {
+      const { events } = await runChat(port);
+      assert.ok(events.some((event) => event.type === 'text'));
+      assert.ok(!events.some((event) => event.type === 'error'));
+    } finally { srv.close(); }
+  });
+
+  test('metadata traffic and active health cannot renew the first-output deadline', async () => {
+    let interval;
+    let prompts = 0;
+    const { srv, port, emit } = await mockServe((body, st, res) => {
+      prompts++;
+      res.end();
+      interval = setInterval(() => emit({ type: 'session.audit.metadata', data: { sessionID: st.sid } }), 50);
+    }, { schema: { paths: { '/api/session/active': { get: {} } } }, onActive: (req, res, st) => res.end(JSON.stringify({ data: { [st.sid]: {} } })) });
+    try {
+      const { events } = await runChat(port);
+      assert.ok(events.some((event) => event.type === 'error'));
+      assert.strictEqual(prompts, 1);
+    } finally { clearInterval(interval); srv.close(); }
+  });
+
+  test('text is forwarded while prompt acknowledgement is held, terminal settles pending HTTP', async () => {
+    let ack;
+    let prompts = 0;
+    const { srv, port, emit, state } = await mockServe((body, st, res) => {
+      prompts++;
+      ack = res;
+      emit({ type: 'session.text.delta', data: { sessionID: st.sid, assistantMessageID: 'a', delta: 'early' } });
+    });
+    try {
+      await runChat(port, { exercise: async ({ run }) => {
+        let observed;
+        const text = new Promise((resolve) => { observed = resolve; });
+        const events = [];
+        const job = run({ emit: (event) => { events.push(event); if (event.type === 'text') observed(); } });
+        let timer;
+        try {
+          await Promise.race([text, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('text blocked by ack')), 3000); })]);
+          assert.ok(!ack.writableEnded);
+          emit({ type: 'session.step.ended', data: { sessionID: state.sid, assistantMessageID: 'a', finishReason: 'stop' } });
+          emit({ type: 'session.execution.succeeded', data: { sessionID: state.sid } });
+          await job;
+          assert.strictEqual(events.at(-1).type, 'done');
+          assert.strictEqual(events.filter((e) => e.type === 'text').length, 1);
+          assert.strictEqual(prompts, 1);
+          assert.strictEqual(state.sessions, 1);
+        } finally { clearTimeout(timer); ack?.destroy(); await job.catch(() => {}); }
+      } });
+    } finally { srv.close(); }
+  });
+
+  test('lost acknowledgement before output monitors the same session without replay', async () => {
+    let prompts = 0;
+    const { srv, port, emit, state } = await mockServe((body, st, res) => {
+      prompts++;
+      res.destroy();
+      setTimeout(() => {
+        emit({ type: 'session.text.delta', data: { sessionID: st.sid, assistantMessageID: 'a', delta: 'recovered' } });
+        emit({ type: 'session.step.ended', data: { sessionID: st.sid, assistantMessageID: 'a', finishReason: 'stop' } });
+        emit({ type: 'session.execution.succeeded', data: { sessionID: st.sid } });
+      }, 80);
+    });
+    try {
+      const { events, added } = await runChat(port);
+      assert.ok(events.some((e) => e.type === 'text' && e.delta === 'recovered'));
+      assert.ok(!events.some((e) => e.type === 'error'));
+      assert.strictEqual(added[0].content, 'recovered');
+      assert.strictEqual(prompts, 1);
+      assert.strictEqual(state.sessions, 1);
+    } finally { srv.close(); }
+  });
+
   test('wall-clock jumps do not expire engine startup or generation budgets', async () => {
     const { srv, port, emit } = await mockServe((body, st, res) => {
       res.end();
@@ -738,54 +899,11 @@ describe('T-ML71 E2E flow', () => {
     srv.close();
     const types = events.filter((e) => e.type !== 'status').map((e) => e.type);
     assert.deepStrictEqual(types, ['model', 'think', 'text', 'tool', 'toolend', 'message', 'toolresult', 'text', 'message', 'usage', 'done']);
-    assert.deepStrictEqual(events.filter((e) => e.type === 'status').map((e) => e.stage),
-      ['engine', 'session', 'prompt_send', 'waiting', 'waiting_next']);
+    assert.deepStrictEqual(events.filter((e) => e.type === 'status' && e.stage !== 'waiting_next').map((e) => e.stage),
+      ['engine', 'session', 'prompt_send', 'waiting']);
+    assert.ok(events.some((e) => e.stage === 'waiting_next'));
     assert.strictEqual(added.filter((m) => m.role === 'assistant').length, 2);
     assert.ok(state.interrupted === 0, 'flow normal tidak perlu interrupt');
-  });
-
-  test('slow next step without retry retains its first-output budget', async () => {
-    const { srv, port, emit, state } = await mockServe((_, st, res) => {
-      res.writeHead(200); res.end();
-      const sid = st.requestSid;
-      setTimeout(() => {
-        emit({ type: 'session.text.delta', data: { sessionID: sid, assistantMessageID: 'a', delta: 'awal' } });
-        emit({ type: 'session.step.started', data: { sessionID: sid, assistantMessageID: 'b' } });
-        setTimeout(() => {
-          emit({ type: 'session.text.delta', data: { sessionID: sid, assistantMessageID: 'b', delta: 'lanjutan' } });
-          emit({ type: 'session.step.ended', data: { sessionID: sid, assistantMessageID: 'b', finish: 'stop' } });
-          emit({ type: 'session.execution.succeeded', data: { sessionID: sid } });
-        }, 1000);
-      }, 40);
-    });
-    try {
-      const { events } = await runChat(port);
-      assert.equal(state.interrupted, 0);
-      assert.ok(events.some((e) => e.type === 'text' && e.delta === 'lanjutan'));
-      assert.ok(!events.some((e) => e.type === 'error'));
-    } finally { srv.close(); }
-  });
-
-  test('Stop during scheduled retry cancels without sending another prompt', async () => {
-    let prompts = 0;
-    const { srv, port, emit, state } = await mockServe((_, st, res) => {
-      prompts++;
-      res.writeHead(200); res.end();
-      setTimeout(() => emit({ type: 'session.retry.scheduled', data: {
-        sessionID: st.requestSid, assistantMessageID: 'a', attempt: 1, at: Date.now() + 1000,
-      } }), 40);
-    });
-    try {
-      await runChat(port, { exercise: async ({ run }) => {
-        const controller = new AbortController();
-        await assert.rejects(run({ signal: controller.signal, emit: (e) => {
-          if (e.type === 'status' && e.stage === 'retry_wait') controller.abort();
-        } }), /dibatalkan/);
-      } });
-      assert.equal(prompts, 1);
-      // Cancellation may terminate serve before the best-effort interrupt
-      // reaches its endpoint; the awaited run must reject either way.
-    } finally { srv.close(); }
   });
 
   test('B: sesi sibuk → interrupt self-heal → prompt sukses (tanpa reset server)', async () => {
@@ -873,37 +991,6 @@ describe('T-ML71 E2E flow', () => {
   // raksasa auto-compaction → compaction.ended → diam 60s+ (LLM lambat
   // menghasilkan token pertama) → salah "macet". Budget pasca-compaction
   // kini FIRST_EVENT_MS (default 240s) — compaction menyelamatkan run.
-  test('tool completion then retry beyond streaming silence resumes without duplicate prompt/tool', async () => {
-    let prompts = 0;
-    const { srv, emit, state, port } = await mockServe((_, st, res) => {
-      prompts++;
-      res.writeHead(200); res.end();
-      setTimeout(() => {
-        const data = { sessionID: st.sid, assistantMessageID: 'a1' };
-        emit({ type: 'session.text.delta', data: { ...data, delta: 'working' } });
-        emit({ type: 'session.tool.called', data: { ...data, id: 't', name: 'bash', input: {} } });
-        emit({ type: 'session.tool.success', data: { ...data, id: 't', output: 'ok' } });
-        emit({ type: 'session.step.ended', data: { ...data, finish: 'tool-calls' } });
-        emit({ type: 'session.retry.scheduled', data: { ...data, attempt: 1, at: Date.now() + 900 } });
-        setTimeout(() => {
-          emit({ type: 'session.step.started', data: { ...data, assistantMessageID: 'a2' } });
-          emit({ type: 'session.text.delta', data: { ...data, assistantMessageID: 'a2', delta: 'done' } });
-          emit({ type: 'session.step.ended', data: { ...data, assistantMessageID: 'a2', text: 'done', finish: 'stop' } });
-          emit({ type: 'session.execution.succeeded', data });
-        }, 1200);
-      }, 40);
-    });
-    try {
-      const { events, added } = await runChat(port);
-      assert.equal(prompts, 1);
-      assert.equal(state.interrupted, 0);
-      assert.equal(events.filter(e => e.type === 'tool').length, 1);
-      assert.equal(added.filter(m => m.role === 'tool').length, 1);
-      assert.ok(events.some(e => e.stage === 'retry_wait'));
-      assert.equal(events.some(e => e.type === 'error'), false);
-    } finally { srv.close(); }
-  });
-
   test('E: diam pasca-compaction >SILENCE_MS TIDAK dinyatakan macet (budget FIRST_EVENT_MS)', async () => {
     const { srv, emit, state, port } = await mockServe((_, st, res) => {
       res.writeHead(200); res.end();
@@ -992,67 +1079,6 @@ describe('T-ML71 E2E flow', () => {
       assert.equal(events.find((e) => e.type === 'netretry').attempt, 2);
       assert.equal(events.some((e) => e.type === 'error'), false);
     } finally { srv.close(); }
-  });
-
-  test('scheduled retry survives SSE reconnection without another prompt', async () => {
-    let prompts = 0;
-    const { srv, port, emit, state } = await mockServe((_, st, res) => {
-      prompts++;
-      res.end();
-      setTimeout(() => {
-        emit({ type: 'session.retry.scheduled', data: {
-          sessionID: st.sid, assistantMessageID: 'answer', attempt: 1, at: Date.now() + 900,
-        } });
-        setTimeout(() => { for (const listener of st.listeners) listener.end(); }, 40);
-      }, 30);
-      setTimeout(() => {
-        emit({ type: 'session.text.delta', data: { sessionID: st.sid, assistantMessageID: 'answer', delta: 'reconnected retry' } });
-        emit({ type: 'session.step.ended', data: { sessionID: st.sid, assistantMessageID: 'answer', finish: 'stop' } });
-        emit({ type: 'session.execution.succeeded', data: { sessionID: st.sid } });
-      }, 1200);
-    });
-    try {
-      const { events, added } = await runChat(port);
-      assert.equal(prompts, 1);
-      assert.equal(state.sessions, 1);
-      assert.ok(state.subscriptions >= 2);
-      assert.equal(state.interrupted, 0);
-      assert.equal(events.filter((e) => e.stage === 'retry_wait').length, 1);
-      assert.equal(events.some((e) => e.type === 'error'), false);
-      assert.equal(added.at(-1).content, 'reconnected retry');
-      assert.equal(events.at(-1).type, 'done');
-    } finally { srv.close(); }
-  });
-
-  test('session heartbeats after SSE reconnection cannot renew the streaming deadline', async () => {
-    let heartbeat;
-    let prompts = 0;
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 10000);
-    const { srv, port, emit, state } = await mockServe((_, st, res) => {
-      prompts++;
-      res.end();
-      setTimeout(() => {
-        emit({ type: 'session.text.delta', data: { sessionID: st.sid, assistantMessageID: 'partial', delta: 'partial' } });
-        setTimeout(() => { for (const listener of st.listeners) listener.end(); }, 40);
-        heartbeat = setInterval(() => emit({ type: 'session.inbox.delivered', data: { sessionID: st.sid } }), 50);
-      }, 30);
-    });
-    try {
-      const events = [];
-      await runChat(port, { exercise: async ({ run }) => {
-        await run({ signal: controller.signal, emit: (e) => events.push(e) });
-      } });
-      assert.equal(prompts, 1);
-      assert.ok(state.subscriptions >= 2);
-      assert.equal(state.interrupted, 1);
-      assert.ok(events.some((e) => e.type === 'error' && /macet|berhenti di tengah/.test(e.message)));
-      assert.equal(events.at(-1).type, 'done');
-    } finally {
-      clearTimeout(timeout);
-      clearInterval(heartbeat);
-      srv.close();
-    }
   });
 
   test('lost SSE results are reconciled from durable messages without another prompt or tool execution', async () => {

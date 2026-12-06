@@ -3,56 +3,46 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { RunWait } = require('../run-wait');
 
-test('new step waits for output; replay and heartbeat cannot renew deadline', () => {
+test('metadata, empty progress and duplicate waiting markers cannot renew a deadline', () => {
   let now = 0;
-  const w = new RunWait({ first: 240, stream: 60, tool: 480, now: () => now });
-  w.event({ type: 'session.text.delta', data: { delta: 'a' } });
-  now = 50;
-  w.event({ type: 'session.step.started', data: { assistantMessageID: 'next' } });
-  now = 120;
-  assert.equal(w.remaining(false), 170);
-  w.event({ type: 'session.step.started', data: { assistantMessageID: 'next' } });
-  w.event({ type: 'session.inbox.delivered', data: {} });
-  assert.equal(w.remaining(false), 170);
-  w.event({ type: 'session.text.delta', data: { delta: 'b' } });
-  assert.equal(w.remaining(false), 60);
-});
-test('retry schedule is bounded, replay cannot extend it, diagnostics exclude payload', () => {
-  let now = 0;
-  const w = new RunWait({ first: 240, stream: 60, tool: 480, now: () => now });
-  const r = { type: 'session.retry.scheduled', data: { assistantMessageID: 'a', attempt: 2,
-    at: Date.now() + 80000, error: { status: 429, message: 'secret' } } };
-  const info = w.event(r);
-  assert.equal(info.category, 'rate_limit');
-  assert.ok(info.retryAfterMs > 79000 && info.retryAfterMs <= 80000);
-  assert.equal(JSON.stringify(info).includes('secret'), false);
-  const deadline = w.deadline;
-  now = 100;
-  assert.equal(w.event(r), undefined);
-  assert.equal(w.deadline, deadline);
-  assert.equal(w.event({ type: r.type, data: { attempt: 3, at: Number.MAX_SAFE_INTEGER } }).retryAfterMs, null);
-  assert.equal(w.remaining(false), 240);
-  now += 241;
-  assert.equal(w.remaining(false), 1);
-});
-test('completed tool permits slow follow-up; other open tools keep tool budget', () => {
-  const w = new RunWait({ first: 240, stream: 60, tool: 480, now: () => 0 });
-  w.event({ type: 'session.tool.called' });
-  assert.equal(w.remaining(true), 480);
-  w.event({ type: 'session.tool.success' });
-  assert.equal(w.remaining(false), 240);
-  assert.equal(w.remaining(true), 480);
+  const wait = new RunWait({ firstMs: 240, silenceMs: 60, toolMs: 480, now: () => now });
+  for (now = 10; now <= 250; now += 10) {
+    wait.event({ type: 'session.metadata' });
+    wait.event({ type: 'session.step.started' });
+  }
+  assert.equal(wait.remaining(), 0);
+  now = 300;
+  wait.event({ type: 'session.text.delta' }, { progress: true });
+  assert.equal(wait.remaining(), 60);
+  now = 310;
+  wait.event({ type: 'session.compaction.started' });
+  const deadline = wait.deadline;
+  now = 320;
+  wait.event({ type: 'session.compaction.started' });
+  assert.equal(wait.deadline, deadline);
 });
 
-test('distinct retries and heartbeats cannot exceed the retry sequence limit', () => {
+test('tool follow-up uses first-output budget, remaining open tools keep tool budget', () => {
   let now = 0;
-  const w = new RunWait({ first: 240000, stream: 60000, tool: 480000, now: () => now });
-  w.event({ type: 'session.retry.scheduled', data: { attempt: 1 } });
-  assert.equal(w.retryLimit, 360000);
-  now = 350000;
-  w.event({ type: 'session.retry.scheduled', data: { attempt: 2 } });
-  w.event({ type: 'session.inbox.delivered' });
-  assert.equal(w.remaining(false), 10000);
-  now = 360001;
-  assert.equal(w.remaining(false), 1);
+  const wait = new RunWait({ firstMs: 240, silenceMs: 60, toolMs: 480, now: () => now });
+  wait.event({ type: 'session.tool.called' }, { progress: true, openTools: true });
+  now = 10;
+  wait.event({ type: 'session.tool.success' }, { progress: true, openTools: true });
+  assert.equal(wait.remaining(), 480);
+  now = 20;
+  wait.event({ type: 'session.tool.success' }, { progress: true });
+  assert.equal(wait.remaining(), 240);
+  wait.event({ type: 'session.step.started' });
+  assert.equal(wait.remaining(), 240);
+});
+
+test('retry attempts cannot exceed the absolute sequence cap; genuine output resets it', () => {
+  let now = 0;
+  const wait = new RunWait({ firstMs: 240, silenceMs: 60, toolMs: 480, now: () => now });
+  wait.event({ type: 'session.retry.scheduled' }, { retryDelay: 99999 });
+  assert.equal(wait.deadline, 480);
+  for (now = 100; now < 600; now += 100) wait.event({ type: 'session.retry.scheduled' }, { retryDelay: 99999 });
+  assert.equal(wait.remaining(), 0);
+  wait.event({ type: 'session.text.delta' }, { progress: true });
+  assert.equal(wait.retryDeadline, null);
 });

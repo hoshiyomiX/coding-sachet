@@ -11,6 +11,16 @@
 
 const log = require('./log');
 
+function abortableDelay(ms, signal) {
+  signal?.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const cleanup = () => signal?.removeEventListener('abort', abort);
+    const timer = setTimeout(() => { cleanup(); resolve(); }, ms);
+    const abort = () => { clearTimeout(timer); cleanup(); reject(signal.reason); };
+    signal?.addEventListener('abort', abort, { once: true });
+  });
+}
+
 /**
  * fetch() with bounded retries for connection-level failures.
  * AbortError (caller cancel / timeout signal) is never retried.
@@ -46,8 +56,9 @@ async function fetchWithRetry(url, opts = {}, { retries = 2, delays = [400, 900]
 async function fetchRetryTimeout(url, opts = {}, { timeoutMs = 20000, retries = 2, delays = [500, 1000] } = {}) {
   let lastErr;
   for (let attempt = 0; attempt <= retries; attempt++) {
+    opts.signal?.throwIfAborted();
     if (attempt > 0) {
-      await new Promise((r) => setTimeout(r, delays[Math.min(attempt - 1, delays.length - 1)]));
+      await abortableDelay(delays[Math.min(attempt - 1, delays.length - 1)], opts.signal);
     }
     // Combine a fresh per-attempt timeout with the caller's signal (if any).
     const timeoutSignal = AbortSignal.timeout(timeoutMs);

@@ -1,45 +1,43 @@
-# Penantian langkah dan retry engine
+# Penantian respons engine
 
-Audit `logcat-20261205-142942.txt` (app 1.0.115, engine 2.4.2)
-menunjukkan prompt diterima, teks pertama setelah 60,30 detik, tool sukses,
-lalu `session.retry.scheduled`. Bridge memotong run setelah 60 detik diam.
-Alasan retry upstream tidak tersedia dalam log tersebut.
+Bridge membuka dan memvalidasi subscription SSE (HTTP 200 dan content type SSE)
+sebelum mengirim prompt. Readiness dibatasi 10 detik. Pump event berjalan paralel
+dengan POST prompt: teks tidak ditahan sampai ack. Terminal dapat menyelesaikan
+turn dan membatalkan penantian ack lokal tanpa menginterupsi run yang selesai.
 
-Bridge sekarang memakai deadline monotonic per fase: menunggu keluaran
-240 detik, streaming 60 detik, dan tool 480 detik. Langkah baru setelah tool
-mendapat budget menunggu keluaran, bukan langsung budget streaming.
-Nilainya tetap mengikuti environment budget yang sudah ada.
+Ack POST dibatasi 30 detik. Timeout, koneksi putus, dan HTTP 5xx merupakan
+submission ambigu: bridge tetap memantau sesi yang sama serta snapshot durable,
+tanpa mengirim prompt ulang. Busy eksplisit dapat di-interrupt dan dicoba sekali
+hanya jika belum ada bukti run baru. Health atau idle saja tidak membuktikan
+completion; tanpa terminal atau bukti durable completion, pengguna mendapat error.
 
-Payload retry V2 memakai `assistantMessageID`, `attempt`, `at`, dan structured
-`error.status`. Jadwal `at` yang valid dikonversi sekali ke durasi; jadwal lebih
-dari 120 detik ke depan atau tidak dikenal memakai fallback budget menunggu.
-Rangkaian retry tanpa keluaran dibatasi sejak retry pertama hingga
-`min(480000, FIRST_EVENT_MS + 120000)` milidetik (default 360 detik).
-Deadline total run tetap berlaku. Schedule yang sama, step ID yang sama,
-dan heartbeat tidak memperbarui deadline. Keluaran teks/reasoning membuka
-budget streaming dan mengakhiri rangkaian penantian retry tersebut.
+| Fase | Batas default |
+| --- | --- |
+| Keluaran pertama / langkah berikutnya | 240 detik |
+| Diam saat menghasilkan keluaran | 60 detik |
+| Tool masih terbuka | 480 detik |
+| Rangkaian retry native tanpa progress | maksimum 360 detik sejak retry pertama |
+| Antrean backend | 600 detik (`SACHET_OC_QUEUE_WAIT_MS`) |
+| Antrean Android | 630 detik sejak queued pertama |
+| Diam setelah mulai berjalan di Android | 540 detik |
+| Batas keseluruhan fase backend | `requestTimeoutMs * 12` (default 60 menit) |
 
-Metadata retry engine 1.19.6 belum dibuktikan di perangkat: field yang tidak
-dikenal tidak ditebak. Fallback tetap dibatasi. Bridge tidak mengirim ulang
-prompt untuk menangani event retry; engine tetap memiliki percobaan tersebut.
+Deadline memakai clock monotonic. Retry individual dibatasi minimum batas
+rangkaian dan waktu sekarang + delay (clamp 0–240 detik) + 240 detik.
+Metadata, heartbeat, replay, status, serta health tidak memperpanjang deadline.
+Progress baru mereset rangkaian retry. Tool selesai mengizinkan anggaran langkah
+berikutnya; jika tool lain masih terbuka, anggaran tool tetap berlaku.
 
-UI menampilkan “Mencoba lagi…” atau “Menunggu jawaban lanjutan…”, mempertahankan
-teks dan hasil tool. Status ini tidak menjadi bukti generation/provider hidup
-dan tidak mereset watchdog Android 540 detik. Stop tetap membatalkan request.
+Slot antrean yang dibatalkan atau kedaluwarsa menjadi no-op ketika mencapai
+gilirannya. Slot tersebut tidak menginterupsi run aktif. Android memisahkan
+antrean dari watchdog keluaran; queued/started duplikat tidak memperpanjang batas.
+Timeout antrean lokal membatalkan call dan menampilkan error tanpa auto replay.
 
-Trace mencatat nomor retry, delay valid, status HTTP yang tersedia, kategori
-rate limit/upstream/unknown, serta durasi menunggu keluaran per step.
-Pesan error mentah, body upstream, prompt, dan hasil tool tidak disalin ke
-diagnostik retry. Ekspor log menyertakan maksimum 200 baris trace Android
-terbaru agar korelasi request/attempt bertahan saat logcat terpangkas.
-Log akhir server memakai outcome sehingga akhir stream tidak disamakan
-dengan keberhasilan jawaban.
+Stop membatalkan subscription, ack, penantian, dan slot antrean. Recovery koneksi
+Android yang sudah ada tetap dibatasi sekali dan menunggu backend tanpa pending
+run. Ini bukan jaminan exactly-once bagi efek samping tool setelah process death.
+Partial output dipertahankan. Scheme tetap dikirim sebagai user text dan recovery
+history tetap JSON; format prompt native tidak diubah.
 
-Tes mock mencakup tool → retry → jeda melebihi budget streaming → jawaban,
-step baru lambat tanpa retry, Stop saat retry, batas jadwal, replay, heartbeat,
-dan tool paralel. Pemeriksaan Kotlin mencakup label, klasifikasi aktivitas,
-dan batas buffer trace. Mock tidak membuktikan perilaku engine asli.
-Validasi kedua binary hanya melalui CI; build Android dan pengukuran perangkat
-masih diperlukan. Pada perangkat, bandingkan jeda setelah tool, retry yang
-berhasil pulih, error akhir, dan trace penerimaan/pembaruan UI. Penyebab
-DNS/TLS/antrean provider tetap tidak diketahui jika engine tidak menyediakannya.
+Tes lokal menggunakan proxy Node palsu dan provider sintetis. Validasi engine asli
+2.4.2/1.19.6 serta APK hanya melalui CI; tes lokal bukan bukti hasil CI.

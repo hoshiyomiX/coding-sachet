@@ -21,6 +21,8 @@ function createTrace(requestId, attemptId) {
     mark('summary', { outcome, queueMs: delta('queue', 'dequeued'), engineReadyMs: delta('engine', 'engine_ready'),
       promptAckMs: delta('prompt_send', 'prompt_ack'), firstReasoningMs: marks.first_reasoning ?? null,
       firstTextMs: marks.first_text ?? null, opaqueEngineWaitMs: delta('prompt_ack', 'first_output'),
+      engineToFirstTextForwardMs: delta('first_text', 'first_text_forwarded'),
+      outputBeforeAck: marks.first_output === undefined || marks.prompt_ack === undefined ? null : marks.first_output < marks.prompt_ack,
       providerHeadersMs: null, providerConnectMs: null, totalMs: performance.now() - start });
   };
   mark('entry');

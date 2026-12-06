@@ -152,16 +152,23 @@ class ChatEngine(val session: Session) {
     // ---- T-ML71: watchdog diam event ----
     private var watchdog: Job? = null
     @Volatile private var lastEventAt = 0L
+    private val waitPolicy = ChatWaitPolicy()
 
     private fun armWatchdog() {
         watchdog?.cancel()
         lastEventAt = System.nanoTime() / 1_000_000
+        waitPolicy.reset(streamAttempt, lastEventAt)
         watchdog = scope.launch {
-            while (isActive && System.nanoTime() / 1_000_000 - lastEventAt < EVENT_SILENCE_MS) {
+            while (isActive && !waitPolicy.expired(System.nanoTime() / 1_000_000)) {
                 delay(10_000)
             }
             if (!isActive || turnCancelled || retryPending) return@launch
             if (live.value?.busy != true) return@launch
+            if (waitPolicy.queued) {
+                live.value = live.value?.copy(error = "Antrean chat terlalu lama; coba lagi.", queued = false)
+                call?.cancel()
+                return@launch
+            }
             Logx.e("chat", "TIDAK ADA event ${EVENT_SILENCE_MS / 1000}s — turn dinyatakan macet; batalkan & pulihkan")
             // Closing the call first lets the server clean up its run before
             // onClosed starts recovery. The cancelled attempt cannot overlap
@@ -377,6 +384,7 @@ class ChatEngine(val session: Session) {
         // T-ML73: data mengalir dari gateway → koneksi LIVE (dot hijau
         // real-time, tanpa menunggu probe periodik berikutnya).
         val type = ev["type"]?.jsonPrimitive?.content
+        waitPolicy.event(streamAttempt, type, System.nanoTime() / 1_000_000, countsAsChatActivity(type))
         if (countsAsChatActivity(type)) bump()
         if (type == "status") {
             live.value = live.value?.copy(stage = ev.str("stage"), queued = false)
@@ -384,9 +392,10 @@ class ChatEngine(val session: Session) {
         }
         if (type in listOf("think", "text", "tool", "message", "toolresult")) {
             trace?.first("state_applied")
+            if (type == "text" && ev.str("delta").isNotEmpty()) trace?.first("text_state_applied")
             live.value = live.value?.copy(stage = null)
         }
-        live.value = live.value?.copy(queued = type == "queued")
+        live.value = live.value?.copy(queued = waitPolicy.queued)
         if (type in listOf("think", "text", "tool", "toolend", "message", "toolresult", "usage")) {
             turnConfig?.let {
                 if (it.provider.baseUrl == Graph.prefs.resolveProvider(it.provider.id).baseUrl)
@@ -585,6 +594,7 @@ class ChatEngine(val session: Session) {
     private fun finish() {
         if (turnCancelled || !busy) return
         watchdog?.cancel()
+        waitPolicy.clear()
         if (retryPending) return // a server-death retry is in flight; the turn continues
         val l = live.value ?: return
         call = null // AgentApi has closed the response before invoking onClosed.
@@ -649,6 +659,7 @@ class ChatEngine(val session: Session) {
     }
 
     fun stop() {
+        waitPolicy.clear()
         trace?.mark("cancelled")
         Logx.i("chat", "stop ditekan — batalkan stream session=${session.id}")
         watchdog?.cancel()
@@ -666,6 +677,7 @@ class ChatEngine(val session: Session) {
 
     /** Explicit runtime stop/restart/reset must not launch an automatic retry. */
     fun interrupt(reason: String) {
+        waitPolicy.clear()
         if (!busy) return
         watchdog?.cancel()
         turnCancelled = true
@@ -688,6 +700,7 @@ class ChatEngine(val session: Session) {
     }
 
     fun dispose() {
+        waitPolicy.clear()
         turnCancelled = true
         streamAttempt++
         recoveryJob?.cancel()

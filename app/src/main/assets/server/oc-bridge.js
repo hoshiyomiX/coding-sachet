@@ -433,6 +433,10 @@ function ocRequest(port, password, method, urlPath, body, timeoutMs = 30000, sig
       res.setEncoding('utf8');
       res.on('data', (c) => { s += c; if (s.length > 8_000_000) req.destroy(); });
       res.on('end', () => resolve({ status: res.statusCode, body: s }));
+      const incomplete = () => resolve({ status: 0, body: '', error: 'response incomplete' });
+      res.on('aborted', incomplete);
+      res.on('error', incomplete);
+      res.on('close', () => { if (!res.complete) incomplete(); });
     });
     req.on('error', (e) => resolve({ status: 0, body: '', error: e.message }));
     const abort = () => req.destroy(new Error('dibatalkan'));
@@ -441,7 +445,8 @@ function ocRequest(port, password, method, urlPath, body, timeoutMs = 30000, sig
       req.on('close', () => signal.removeEventListener('abort', abort));
       if (signal.aborted) abort();
     }
-    req.setTimeout(timeoutMs, () => { req.destroy(new Error(`timeout ${timeoutMs}ms`)); });
+    const requestTimer = setTimeout(() => req.destroy(new Error(`timeout ${timeoutMs}ms`)), timeoutMs);
+    req.once('close', () => clearTimeout(requestTimer));
     if (data != null) req.write(data);
     req.end();
   });
@@ -455,18 +460,34 @@ function ocRequest(port, password, method, urlPath, body, timeoutMs = 30000, sig
  *  versi lama. Solusi: fallback polling /api/event?direct bila SSE mati <
  *  45s tanpa event sama sekali… simpelnya: set socket keepAlive + deteksi
  *  putus-CEPAT lalu RECONNECT otomatis (bukan langsung gagal-kan run). */
-function openEventStream(port, password, filter, observe) {
+function openEventStream(port, password, filter, observe, signal) {
   const events = [];
   const waiters = [];
   let buf = '';
   let closed = false;
   let everReceived = false; // ada `data:` sungguhan sejak koneksi terbuka?
   let closedAt = 0; // epoch ms saat stream putus pertama kali
+  let resolveReady, rejectReady;
+  let readyDone = false;
+  const ready = new Promise((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
+  ready.catch(() => {});
+  const settleReady = (error) => {
+    if (readyDone) return;
+    readyDone = true;
+    clearTimeout(readyTimer);
+    if (error) rejectReady(error); else resolveReady();
+  };
+  const readyTimer = setTimeout(() => req.destroy(new Error('timeout subscription OpenCode')), 10000);
   const req = http.request({ host: '127.0.0.1', port, path: '/api/event', method: 'GET', headers: {
     authorization: 'Basic ' + Buffer.from('opencode:' + password).toString('base64'),
   } }, (res) => {
+    if (res.statusCode !== 200 || !/^text\/event-stream(?:;|$)/i.test(res.headers['content-type'] || '')) {
+      req.destroy(new Error('subscription OpenCode bukan SSE HTTP 200'));
+      return;
+    }
     res.setEncoding('utf8');
     const wake = () => {
+      settleReady(new Error('subscription OpenCode ditutup'));
       if (!closed && !closedAt) closedAt = Date.now();
       closed = true;
       for (const w of waiters.splice(0)) w();
@@ -496,10 +517,16 @@ function openEventStream(port, password, filter, observe) {
     res.on('end', wake);
     res.on('close', wake);
     res.on('error', wake);
+    settleReady();
   });
-  req.on('error', () => { if (!closedAt) closedAt = Date.now(); closed = true; for (const w of waiters.splice(0)) w(); });
+  const abort = () => req.destroy(new Error('dibatalkan'));
+  signal?.addEventListener('abort', abort, { once: true });
+  req.on('close', () => signal?.removeEventListener('abort', abort));
+  req.on('error', (error) => { settleReady(error); if (!closedAt) closedAt = Date.now(); closed = true; for (const w of waiters.splice(0)) w(); });
+  if (signal?.aborted) abort();
   req.end();
   return {
+    ready,
     events,
     waiters,
     isClosed: () => closed || req.destroyed,
@@ -508,7 +535,7 @@ function openEventStream(port, password, filter, observe) {
     deadWithoutData: () => (closed || req.destroyed) && !everReceived,
     /** epoch ms saat koneksi putus (0 = masih hidup). */
     closedAtMs: () => closedAt,
-    close: () => { closed = true; closedAt = closedAt || Date.now(); try { req.destroy(); } catch { /* ignore */ } },
+    close: () => { settleReady(new Error('subscription ditutup')); closed = true; closedAt = closedAt || Date.now(); try { req.destroy(); } catch { /* ignore */ } },
   };
 }
 
@@ -1063,21 +1090,34 @@ function armIdleRelease() {
   idleTimer = setTimeout(() => { if (!pendingRuns) killServe('idle_release').catch(() => {}); }, IDLE_MS);
   idleTimer.unref();
 }
-function exclusive(task, signal) {
+function exclusive(task, signal, queueWaitMs = 0) {
   pendingRuns++;
   clearTimeout(idleTimer);
+  let started = false;
+  let cancelled = null;
+  let released = false;
+  let queueTimer;
+  const release = () => { if (!released) { released = true; pendingRuns--; armIdleRelease(); } };
   const job = runQueue.then(async () => {
+    clearTimeout(queueTimer);
+    if (cancelled) throw cancelled;
     if (signal?.aborted) throw new Error('dibatalkan');
+    started = true;
     return task();
-  }).finally(() => { pendingRuns--; armIdleRelease(); });
+  }).finally(release);
   runQueue = job.catch(() => {});
   // Cancellation of a queued caller is immediate; its slot stays ordered and
   // becomes a no-op when reached. Never release another task into a live run.
   return new Promise((resolve, reject) => {
-    const abort = () => reject(new Error('dibatalkan'));
+    const cancel = (error) => {
+      if (!started) { cancelled = error; release(); clearTimeout(queueTimer); }
+      reject(error);
+    };
+    const abort = () => cancel(new Error('dibatalkan'));
+    if (queueWaitMs > 0) queueTimer = setTimeout(() => cancel(new Error('Antrean chat terlalu lama; coba lagi.')), queueWaitMs);
     signal?.addEventListener('abort', abort, { once: true });
     if (signal?.aborted) abort();
-    job.then(resolve, reject).finally(() => signal?.removeEventListener('abort', abort));
+    job.then(resolve, reject).finally(() => { clearTimeout(queueTimer); signal?.removeEventListener('abort', abort); });
   });
 }
 async function prewarmEngine(args) {
@@ -1101,7 +1141,7 @@ async function runOcChat(args) {
       args.trace?.mark('dequeued');
       if (queued) args.emit({ type: 'started' });
       return runOcChatExclusive(args);
-    }, args.signal);
+    }, args.signal, envInt('SACHET_OC_QUEUE_WAIT_MS', 600000));
   } finally { clearInterval(heartbeat); }
 }
 
@@ -1110,10 +1150,13 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
   if (!['plan', 'build'].includes(agent)) throw new Error('agent harus plan atau build');
   const send = emit;
   let outputStarted = false;
+  let progressSerial = 0;
   let promptSubmitted = false;
   emit = (ev) => {
-    if (ev.type === 'think' && ev.delta) trace?.first('first_reasoning');
-    if (ev.type === 'text' && ev.delta) trace?.first('first_text');
+    if (ev.type === 'think' && ev.delta) trace?.first('first_reasoning_forwarded');
+    if (ev.type === 'text' && ev.delta) trace?.first('first_text_forwarded');
+    if ((['think', 'text'].includes(ev.type) && ev.delta) || ['tool', 'toolend', 'toolresult'].includes(ev.type)) progressSerial++;
+    if (ev.type === 'message' && (ev.msg?.content || ev.msg?.thinking || ev.msg?.toolCalls?.length)) progressSerial++;
     if (['think', 'text'].includes(ev.type) && ev.delta) trace?.first('first_output');
     if (['think', 'text', 'tool', 'message', 'toolresult'].includes(ev.type)) outputStarted = true;
     send(ev);
@@ -1200,8 +1243,11 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
     log.inf('oc', `prompt ${prompt.length}ch (history ${messages.length} msg, seen ${st.seen}${attempt > 1 ? `, percobaan ${attempt}` : ''})`);
     // Buka SSE SEBELUM prompt agar tidak ada event awal yang terlewat.
     // `let` + filter disimpan: pump reconnect SSE putus-awal (bukti v2.4.2).
+    let runEvidence = false;
     const observe = (rec) => {
       if (!isRunActivity(rec)) return;
+      if (isTerminalEvent(rec) || rec.type === 'session.step.started' || rec.type === 'session.tool.input.started' ||
+          (['session.reasoning.delta', 'session.text.delta'].includes(rec.type) && rec.data?.delta) || rec.type === 'session.tool.called') runEvidence = true;
       trace?.first('first_session_event', { eventType: rec.type });
       if (rec.type === 'session.reasoning.delta' && rec.data?.delta) trace?.first('first_reasoning');
       if (rec.type === 'session.text.delta' && rec.data?.delta) trace?.first('first_text');
@@ -1211,12 +1257,15 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
     const baselineIDs = baseline ? new Set(baseline.data.map((m) => m.id)) : null;
     const eventIDs = new Set();
     const streamFilter = (rec) => {
+      if (!promptSubmitted) return false;
       if (rec.data?.sessionID && rec.data.sessionID !== sid) return false;
+      const messageID = rec.data?.assistantMessageID ?? rec.data?.messageID ?? rec.data?.messageId ?? rec.data?.message?.id;
+      if (messageID && baselineIDs?.has(messageID)) return false;
       if (rec.id && eventIDs.has(rec.id)) return false;
       if (rec.id) eventIDs.add(rec.id);
       return true;
     };
-    let stream = openEventStream(port, password, streamFilter, observe);
+    let stream = openEventStream(port, password, streamFilter, observe, signal);
     usedStream = stream;
     let reconnects = 0;
     /** SSE putus TANPA data = idle close v2.4.2 → reconnect (maks 3);
@@ -1225,7 +1274,7 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
       reconnects++;
       log.wrn('oc', `stream event terputus sid=${sid} reconnect=${reconnects} — rekonsiliasi sesi yang sama`);
       stream.close();
-      stream = openEventStream(port, password, streamFilter, observe);
+      stream = openEventStream(port, password, streamFilter, observe, signal);
       usedStream = stream;
       return stream;
     };
@@ -1248,20 +1297,27 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
     // menerjemahkan ulang event lama saat fase executor mulai.
     let consumed = 0;
     let terminal = null;
-    let lastRunEvent = 'none';
+    const ackController = new AbortController();
+    const cancelAck = () => ackController.abort();
+    signal?.addEventListener('abort', cancelAck, { once: true });
+    let ackFinished = false;
+    let ackTask;
+    let submission = 'not_sent';
 
     const runPhase = () => new Promise((resolve, reject) => {
-      let lastEventTime = performance.now();
       let lastSessionEvent = 'none';
       let silenceTimer = null;
       let phaseFinished = false;
       let waitingForIdle = false;
+      let phase = 'waiting';
+      let retryDelay = 0;
       let serial = 0;
-      let checkedSerial = -1;
       let probing = false;
       let needsReconcile = false;
       let finalStep = false;
       let eventTerminal = null;
+      const wait = new RunWait({ firstMs: FIRST_EVENT_MS, silenceMs: SILENCE_MS, toolMs: TOOL_SILENCE_MS });
+      let nextProbeAt = performance.now() + Math.min(SILENCE_MS, FIRST_EVENT_MS);
       const idleController = new AbortController();
       const finishPhase = (error) => {
         if (phaseFinished) return;
@@ -1272,15 +1328,13 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
         if (error) reject(error); else resolve();
       };
       const timer = setTimeout(() => finishPhase(new Error('timeout menunggu session.execution terminal')), config.requestTimeoutMs * 12);
-      cancelPhase = () => finishPhase(new Error('dibatalkan'));
+      cancelPhase = (error) => finishPhase(error || new Error('dibatalkan'));
       if (signal && signal.aborted) { cancelPhase(); return; }
-      const wait = new RunWait({ first: FIRST_EVENT_MS, stream: SILENCE_MS, tool: TOOL_SILENCE_MS });
       const probe = async () => {
         if (probing || phaseFinished) return;
         probing = true;
-        checkedSerial = serial;
         const observedSerial = serial;
-        const probeSignal = idleController.signal;
+        const probeSignal = AbortSignal.any([idleController.signal, AbortSignal.timeout(Math.max(1, Math.ceil(wait.remaining())))]);
         try {
           if (entry.proc.exitCode !== null || entry.proc.signalCode !== null) {
             throw new Error(`OpenCode process exited: code=${entry.proc.exitCode} signal=${entry.proc.signalCode}`);
@@ -1298,7 +1352,7 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
           let recovered = null;
           let complete = false;
           if (healthy && baselineIDs) {
-            const deadline = performance.now() + 5000;
+            const deadline = performance.now() + Math.min(5000, wait.remaining());
             const items = [];
             let cursor = null;
             for (let page = 0; page < 10 && performance.now() < deadline; page++) {
@@ -1312,12 +1366,19 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
             // Publish in transcript order only when every new message was
             // read. An incomplete page must not put the final answer before
             // an earlier tool round that arrives in a later snapshot.
-            if (complete) recovered = reconcileMessages(items, baselineIDs, tstate);
+            if (complete) {
+              const beforeProgress = progressSerial;
+              const wasTool = hasOpenTools(tstate);
+              recovered = reconcileMessages(items, baselineIDs, tstate);
+              wait.event({ type: wasTool && !hasOpenTools(tstate) ? 'session.tool.success' : 'session.snapshot' },
+                { progress: progressSerial !== beforeProgress, openTools: hasOpenTools(tstate) });
+              phase = wait.phase;
+            }
           }
           if (phaseFinished) return;
-          log.inf('oc', `watchdog sid=${sid} phase=${wait.phase} quietMs=${Math.round(performance.now() - lastEventTime)} healthy=${healthy} active=${running} snapshotComplete=${complete} reconnects=${reconnects}`);
-          if (serial === observedSerial && ((eventTerminal && (!baselineIDs || complete)) ||
-              (running === false && ((complete && recovered) || (finalStep && !needsReconcile && !hasOpenTools(tstate)))))) {
+          log.inf('oc', `watchdog sid=${sid} phase=${phase} quietMs=${Math.round(performance.now() - wait.lastProgressAt)} healthy=${healthy} active=${running} snapshotComplete=${complete} reconnects=${reconnects}`);
+          if ((eventTerminal && complete && recovered) || (serial === observedSerial && ((eventTerminal && (!baselineIDs || complete)) ||
+              (running === false && ((complete && recovered) || (finalStep && !needsReconcile && !hasOpenTools(tstate))))))) {
             terminal = recovered?.type === 'error' ? recovered : eventTerminal || recovered || { type: 'done' };
             finishPhase();
           }
@@ -1327,24 +1388,22 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
           else log.wrn('oc', `watchdog probe sid=${sid} failed (status unavailable)`);
         } finally {
           probing = false;
+          nextProbeAt = performance.now() + SILENCE_MS;
           if (!phaseFinished) armSilence();
         }
       };
       const armSilence = () => {
         if (phaseFinished) return;
         if (silenceTimer) clearTimeout(silenceTimer);
-        // Health probes and stream reconnections preserve RunWait's deadlines;
-        // only phase transitions/progress can renew the remaining budget.
-        const remaining = wait.remaining(hasOpenTools(tstate));
-        const next = checkedSerial !== serial && !probing ? Math.min(SILENCE_MS, remaining) : remaining;
+        const next = Math.min(wait.remaining(), Math.max(1, nextProbeAt - performance.now()));
         silenceTimer = setTimeout(async () => {
           if (phaseFinished) return;
           if (stream.isClosed()) { pump(); return; }
           if (probing) { armSilence(); return; }
-          if (checkedSerial !== serial || wait.remaining(hasOpenTools(tstate)) <= 1) await probe();
+          if (performance.now() >= nextProbeAt || wait.remaining() === 0) await probe();
           if (phaseFinished) return;
-          if (wait.remaining(hasOpenTools(tstate)) <= 1) {
-            log.wrn('oc', `deadline fase ${wait.phase} habis tanpa terminal (sid=${sid} version=${entry.version} last=${lastSessionEvent} lastEventAgoMs=${Math.round(performance.now() - lastEventTime)} openTools=${hasOpenTools(tstate)}) — run dinyatakan macet`);
+          if (wait.remaining() === 0) {
+            log.wrn('oc', `run macet sid=${sid} version=${entry.version} phase=${phase} quietMs=${Math.round(performance.now() - wait.lastProgressAt)} last=${lastSessionEvent}`);
             finishPhase();
           } else armSilence();
         }, Math.max(probing ? 100 : 1, next));
@@ -1358,15 +1417,8 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
             const rec = stream.events[consumed++];
             if (!isRunActivity(rec)) continue;
             trace?.first('first_session_event', { eventType: rec.type });
-            lastEventTime = performance.now();
             lastSessionEvent = rec.type;
             serial++;
-            lastRunEvent = rec.type;
-            const progress = wait.event(rec);
-            if (progress) {
-              trace?.mark(progress.stage, progress);
-              if (progress.stage !== 'step_output') emit({ type: 'status', ...progress });
-            }
             if (isTerminalEvent(rec)) {
               eventTerminal = rec.type === 'session.error' || rec.type === 'error' || /failed|interrupted/.test(rec.type)
                 ? { type: 'error', message: terminalError(rec) || 'session error' } : { type: 'done' };
@@ -1375,9 +1427,14 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
               if (!needsReconcile || !baselineIDs) terminal = eventTerminal;
               break;
             }
+            const beforeProgress = progressSerial;
             translate(rec, tstate);
+            const changed = wait.event(rec, { progress: progressSerial !== beforeProgress,
+              openTools: hasOpenTools(tstate), retryDelay: retryWaitMs(rec.data) });
+            phase = wait.phase;
+            if (changed && phase === 'waiting') stage('waiting_next');
             if (rec.type === 'session.retry.scheduled') {
-              const retryDelay = retryWaitMs(rec.data);
+              retryDelay = retryWaitMs(rec.data);
               emit({ type: 'netretry', attempt: rec.data?.attempt || 1, waitMs: retryDelay });
               log.inf('oc', `retry sid=${sid} attempt=${rec.data?.attempt || 1} waitMs=${retryDelay} status=${Number(rec.data?.error?.status) || 'unknown'}`);
             }
@@ -1391,11 +1448,11 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
               const waitPath = caps.waitPath.replace(/\{[^}]+\}/, sid);
               const confirmIdle = async () => {
                 const idleSignal = idleController.signal;
-                const response = await ocRequest(port, password, 'POST', waitPath, null, config.requestTimeoutMs * 12, idleSignal);
+                const response = await ocRequest(port, password, 'POST', waitPath, null, Math.max(1, wait.remaining()), idleSignal);
                 // Some 1.19.x builds expose /wait but return 503 because that
                 // runtime service is absent. Its active snapshot still works.
                 if (response.status === 503 && caps.activePath) {
-                  const deadline = performance.now() + 15000;
+                  const deadline = performance.now() + Math.min(15000, wait.remaining());
                   while (!phaseFinished && performance.now() < deadline && !idleSignal.aborted) {
                     const active = await ocRequest(port, password, 'GET', caps.activePath, null, 2000, idleSignal);
                     try {
@@ -1458,12 +1515,20 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
         // that tools did not run. Reconnect and reconcile this session instead
         // of replaying the prompt in a replacement session.
         promptSubmitted = true;
-        const pr = await ocRequest(port, password, 'POST', `/api/session/${sid}/prompt`, payload, 30000, signal);
+        submission = 'pending';
+        const pr = await ocRequest(port, password, 'POST', `/api/session/${sid}/prompt`, payload, 30000, ackController.signal);
+        if (ackFinished) return;
         if (signal && signal.aborted) throw new Error('dibatalkan');
         if (pr.status === 200 || pr.status === 201) {
+          submission = 'accepted';
           trace?.mark('prompt_ack', { status: pr.status });
-          stage('waiting');
+          if (!outputStarted) stage('waiting');
           log.dbg('oc', `prompt terkirim sid=${sid}, status=${pr.status} envelope=${!!caps.promptEnvelope}${i ? ' (setelah self-heal)' : ''}`);
+          return;
+        }
+        if (pr.status === 0 || pr.status >= 500 || outputStarted || runEvidence) {
+          submission = 'ambiguous';
+          trace?.mark('prompt_ambiguous', { status: pr.status });
           return;
         }
         if (i === 0 && isBusyRejection(pr.status, pr.body)) {
@@ -1471,14 +1536,18 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
           await interruptSession(port, password, sid);
           continue;
         }
-        throw new Error(`prompt ditolak: HTTP ${pr.status} ${pr.body.slice(0, 200)}`);
+        submission = 'rejected';
+        throw new Error(`prompt ditolak: HTTP ${pr.status}`);
       }
       throw new Error('prompt ditolak: sesi tetap sibuk setelah interrupt');
     };
 
     try {
-      await sendPrompt(prompt);
-      await runPhase();
+      await stream.ready;
+      if (signal?.aborted) throw new Error('dibatalkan');
+      const phaseTask = runPhase();
+      ackTask = sendPrompt(prompt).catch((error) => { if (!ackFinished) cancelPhase?.(error); });
+      await phaseTask;
 
       // T-ML71: fase berakhir TANPA terminal event = run macet (silence/timeout
       // fase) ATAU run masih dieksekusi di server OpenCode (zombie). Dulu bridge
@@ -1521,19 +1590,25 @@ async function runOcChatExclusive({ apiKey, providerId, providerBaseUrl, convers
         emit({
           type: 'error',
           message: produced
-            ? `run OpenCode berhenti di tengah (event terakhir: ${lastRunEvent}) — tekan Lanjutkan untuk meneruskan`
-            : `run OpenCode macet tanpa keluaran (event terakhir: ${lastRunEvent}) — sesi direset, coba lagi`,
+            ? 'run OpenCode berhenti di tengah (tidak ada event terminal) — tekan Lanjutkan untuk meneruskan'
+            : 'run OpenCode macet tanpa keluaran (tidak ada terminal event) — sesi direset, coba lagi',
         });
         emit({ type: 'done' });
         return added;
       }
     } finally {
+      ackFinished = true;
+      ackController.abort();
+      await ackTask;
+      signal?.removeEventListener('abort', cancelAck);
+      trace?.mark('submission_end', { submission });
       cancelPhase = null;
       signal && signal.removeEventListener('abort', onAbort);
       // Tutup SSE yang TERAKHIR dipakai (reconnect mengganti stream).
       (usedStream || stream).close();
     }
 
+    if (signal?.aborted) throw new Error('dibatalkan');
     if (terminal && terminal.type === 'error') {
       // Sesi yang mengalami error mid-run tidak dipercaya — turn berikutnya
       // pakai sesi baru (run zombie bisa masih hidup di dalamnya).

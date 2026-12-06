@@ -90,14 +90,15 @@ function gatewayProviderId(req) {
  * through the tunnel can be slow once, then runs fast). Worst case
  * 15 s + 0.5 s + 15 s stays under the app-side 35 s read timeout, so the
  * app always receives our error JSON instead of its own "timeout". */
-async function fetchModels(apiKey, provider, retryOpts, metadata) {
+async function fetchModels(apiKey, provider, { signal, retryOpts, metadata } = {}) {
   const res = await fetchRetryTimeout(
     provider.baseUrl + '/models',
-    { headers: { Authorization: `Bearer ${apiKey}` } },
+    { headers: { Authorization: `Bearer ${apiKey}` }, signal },
     retryOpts || { timeoutMs: 15000, retries: 1, delays: [500] }
   ).catch((e) => { throw new Error(`Koneksi ke gateway gagal: ${netErrorDetail(e)}`); });
 
-  const text = await res.text().catch(() => '');
+  const text = await res.text();
+  signal?.throwIfAborted();
   if (!res.ok) {
     let msg = text.slice(0, 300);
     try { msg = JSON.parse(text).error?.message || msg; } catch { /* not JSON */ }
@@ -391,16 +392,20 @@ async function route(req, res) {
       return sendJson(res, 200, { models: hit.ids, reasoning: hit.reasoning || {}, cached: true });
     }
     const t0 = Date.now();
+    const catalogAbort = new AbortController();
+    const cancelCatalog = () => catalogAbort.abort();
+    res.once('close', cancelCatalog);
     try {
       const metadata = Object.create(null);
-      const ids = await fetchModels(key, provider, undefined, metadata);
+      const ids = await fetchModels(key, provider, { signal: catalogAbort.signal, metadata });
       modelsCache.set(cacheKey, { at: Date.now(), ids, reasoning: metadata });
       log.inf('srv', `daftar model ${providerId} OK: ${ids.length} model ${Date.now() - t0}ms`);
       return sendJson(res, 200, { models: ids, reasoning: metadata });
     } catch (e) {
+      if (catalogAbort.signal.aborted || res.destroyed || res.writableEnded) return;
       log.err('srv', `daftar model ${providerId} gagal ${Date.now() - t0}ms:`, e.message);
       return sendJson(res, 502, { error: e.message });
-    }
+    } finally { res.removeListener('close', cancelCatalog); }
   }
 
   if (req.method === 'POST' && ['/api/chat', '/api/engine/prewarm'].includes(url.pathname)) {
@@ -446,13 +451,16 @@ async function route(req, res) {
         let catalog = modelsCache.get(cacheKey);
         if (!catalog || Date.now() - catalog.at >= MODELS_CACHE_TTL) {
           const metadata = Object.create(null);
-          const ids = await fetchModels(key, provider, abort.signal, metadata);
+          const ids = await fetchModels(key, provider, { signal: abort.signal, metadata });
           catalog = { at: Date.now(), ids, reasoning: metadata };
           modelsCache.set(cacheKey, catalog);
         }
         reasoning.validate(structuredOptions.modelReasoning, catalog.reasoning || {},
           [(ocDual && ocDual.orchestrator) || body.model, (ocDual && ocDual.executor) || (ocDual && ocDual.orchestrator) || body.model]);
-      } catch (e) { return sendJson(res, 400, { error: e.message }); }
+      } catch (e) {
+        if (abort.signal.aborted || res.destroyed || res.writableEnded) return;
+        return sendJson(res, 400, { error: e.message });
+      }
     }
     const ocReady = ocBundleAvailable();
     trace.mark('validated', { prewarm: warming, historyCount: body.messages?.length ?? 0 });

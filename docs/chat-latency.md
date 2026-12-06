@@ -71,3 +71,20 @@ Periksa Stop saat persiapan, antrean dan output. Jeda provider perlu observasi
 tambahan dari engine/gateway bila tersedia. Belum ada pengukuran sesudah perubahan,
 jadi belum ada klaim penghematan detik atau tokens/detik. Build APK penuh dan
 engine asli memerlukan CI; tes helper/syntax lokal tidak menggantikannya.
+# Arrival, forwarding, dan ack
+
+`first_text` / `first_reasoning` adalah arrival event dari engine di bridge.
+`first_text_forwarded` / `first_reasoning_forwarded` menandai forwarding delta
+nonempty ke stream aplikasi. `engineToFirstTextForwardMs` mengukur selisih teks
+pada clock server yang sama; mark yang tidak tersedia menghasilkan null.
+Android mengukur receipt sendiri dan `text_state_applied` pada penerapan teks ke
+state. Penerapan state belum membuktikan frame telah digambar.
+
+Pump berjalan paralel dengan POST prompt. Output dapat tiba sebelum ack;
+`outputBeforeAck` membedakannya, sedangkan `opaqueEngineWaitMs` tetap selisih
+ack ke output yang diclamp nol. Ack hilang menghasilkan metrik terkait null.
+Ack engine bukan koneksi provider: `providerConnectMs` dan `providerHeadersMs`
+tetap null tanpa instrumentasi upstream. Jangan mengurangkan clock Android dan
+server. Prewarm menyiapkan proses, bukan menjalankan inference. Benchmark lama
+di dokumen ini bukan pengukuran hasil perubahan ini. Kebijakan timeout dan
+ambiguity ada di [engine-retry-wait.md](engine-retry-wait.md).

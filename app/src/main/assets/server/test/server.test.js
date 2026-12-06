@@ -602,9 +602,51 @@ test('HTTP server: /api/models survives a slow first reply (cold VPN path)', asy
   const { providerById } = require('../config');
   // Production uses 15 s budgets; the test injects the same retry SHAPE
   // with a tiny budget so the timeout→retry path runs in milliseconds.
-  const ids = await fetchModels('sk-slow-1', providerById('apinex'), { timeoutMs: 120, retries: 1, delays: [50] });
+  const ids = await fetchModels('sk-slow-1', providerById('apinex'), { retryOpts: { timeoutMs: 120, retries: 1, delays: [50] } });
   assert.deepStrictEqual(ids, ['test-mini', 'test-pro']);
   assert.strictEqual(gw.modelAttempts, 2);
+});
+
+test('catalog cancellation stops chat/prewarm/models validation upstream before inference', async (t) => {
+  const http = require('node:http');
+  let requests = 0;
+  let closed = 0;
+  const gateway = http.createServer((req, res) => {
+    assert.equal(req.url, '/v1/models');
+    requests++;
+    res.on('close', () => closed++);
+  });
+  await new Promise((resolve) => gateway.listen(0, '127.0.0.1', resolve));
+  t.after(() => { gateway.closeAllConnections(); gateway.close(); });
+  useGateways({ apinex: { port: gateway.address().port } });
+  const srv = require('../server').start();
+  await new Promise((resolve) => srv.on('listening', resolve));
+  t.after(() => { srv.closeAllConnections(); srv.close(); });
+  for (const [index, route] of ['/api/chat', '/api/engine/prewarm', '/api/models'].entries()) {
+    const request = http.request({ host: '127.0.0.1', port: srv.address().port, path: route,
+      method: route === '/api/models' ? 'GET' : 'POST',
+      headers: { 'x-sachet-key': `cancel-catalog-${index}`, 'content-type': 'application/json' } });
+    request.on('error', () => {});
+    request.end(route === '/api/models' ? undefined : JSON.stringify({ model: 'reasoner',
+      messages: [{ role: 'user', content: 'hi' }], options: { modelReasoning: { reasoner: { effort: 'high' } } } }));
+    await waitUntil(() => requests === index + 1);
+    request.destroy();
+    await waitUntil(() => closed === index + 1);
+  }
+  assert.equal(requests, 3);
+});
+
+test('catalog backoff is abortable and pre-aborted caller never fetches', async (t) => {
+  const original = global.fetch;
+  t.after(() => { global.fetch = original; });
+  let calls = 0;
+  const controller = new AbortController();
+  global.fetch = async () => { calls++; setImmediate(() => controller.abort()); throw new Error('connect failed'); };
+  const { fetchRetryTimeout } = require('../net');
+  await assert.rejects(fetchRetryTimeout('http://mock/models', { signal: controller.signal }, { retries: 1, delays: [60000] }));
+  assert.equal(calls, 1);
+  await assert.rejects(fetchRetryTimeout('http://mock/models', { signal: controller.signal }));
+  assert.equal(calls, 1);
 });
 
 test('warm-up: a second round within the spacing window is throttled out', async (t) => {
